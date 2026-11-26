@@ -50,6 +50,67 @@ enum Cell {
     Cursor(Color),
 }
 
+/// Lines longer than this (in bytes) are shown as a window of about this many
+/// bytes. A minified bundle or a base64 data URI can be megabytes on one line;
+/// laying all of it out (tens of thousands of wrapped rows) on every frame made
+/// scrolling crawl. The text itself is untouched and stays editable.
+pub const LONG_LINE: usize = 1500;
+
+/// The byte range of `line` to display: `None` for the whole (short) line,
+/// else a [`LONG_LINE`]-sized window at the start, or around `focus` (the
+/// cursor) when it is on the line. Both ends fall on char boundaries.
+pub fn display_window(line: &str, focus: Option<usize>) -> Option<(usize, usize)> {
+    if line.len() <= LONG_LINE {
+        return None;
+    }
+    let mut a = focus.map_or(0, |f| f.min(line.len()).saturating_sub(LONG_LINE / 2));
+    a = a.min(line.len() - LONG_LINE);
+    while !line.is_char_boundary(a) {
+        a -= 1;
+    }
+    let mut b = (a + LONG_LINE).min(line.len());
+    while !line.is_char_boundary(b) {
+        b += 1;
+    }
+    Some((a, b))
+}
+
+/// The part of the highlighted `spans` (one line) that covers bytes `a..b`.
+pub fn clip_spans(spans: &[(String, Color)], a: usize, b: usize) -> Vec<(String, Color)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for (text, color) in spans {
+        let (start, end) = (pos, pos + text.len());
+        pos = end;
+        if end <= a || start >= b {
+            continue;
+        }
+        let from = a.max(start) - start;
+        let to = b.min(end) - start;
+        if text.is_char_boundary(from) && text.is_char_boundary(to) {
+            out.push((text[from..to].to_string(), *color));
+        }
+    }
+    out
+}
+
+/// Dim markers shown before / after a clipped long line.
+pub fn clip_markers(len: usize, a: usize, b: usize) -> (Option<String>, Option<String>) {
+    let human = |n: usize| {
+        if n >= 1024 * 1024 {
+            format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+        } else if n >= 1024 {
+            format!("{:.1} KB", n as f64 / 1024.0)
+        } else {
+            format!("{n} bytes")
+        }
+    };
+    (
+        (a > 0).then(|| format!("… {} before · ", human(a))),
+        (b < len).then(|| format!(" … {} more on this line", human(len - b))),
+    )
+}
+
 /// Builds the styled segments of one logical source line.
 ///
 /// `line_start` is the byte offset of the line within the block text, so the
@@ -144,14 +205,30 @@ pub fn RawBuffer(props: &RawBufferProps, _hooks: Hooks) -> impl Into<AnyElement<
                     spans = vec![(line.to_string(), fg)];
                 }
                 let cursor_col = (Some(idx) == raw.cursor_line).then_some(raw.cursor_col);
-                let contents = build_line_contents(
-                    &spans,
-                    line_start,
-                    cursor_col,
+                // Very long lines: draw only a window (around the cursor
+                // when it is on the line).
+                let window = display_window(line, cursor_col);
+                let (shown, start, col) = match window {
+                    Some((a, b)) => (clip_spans(&spans, a, b), line_start + a, cursor_col.map(|c| c.saturating_sub(a))),
+                    None => (spans, line_start, cursor_col),
+                };
+                let mut contents = build_line_contents(
+                    &shown,
+                    start,
+                    col,
                     raw.cursor_style,
                     raw.selection,
                     fg,
                 );
+                if let Some((a, b)) = window {
+                    let (before, after) = clip_markers(line.len(), a, b);
+                    if let Some(m) = before {
+                        contents.insert(0, MixedTextContent::new(m).color(theme::comment()));
+                    }
+                    if let Some(m) = after {
+                        contents.push(MixedTextContent::new(m).color(theme::comment()));
+                    }
+                }
                 line_start += line.len() + 1;
                 element! {
                     MixedText(contents: contents, wrap: TextWrap::Wrap)
@@ -174,6 +251,28 @@ mod tests {
 
     fn texts(parts: &[MixedTextContent]) -> Vec<String> {
         parts.iter().map(|p| p.text.clone()).collect()
+    }
+
+    #[test]
+    fn long_lines_show_a_window() {
+        let line = "x".repeat(LONG_LINE * 4);
+        assert_eq!(display_window("short", None), None);
+        assert_eq!(display_window(&line, None), Some((0, LONG_LINE)));
+        // Centered on the cursor, clamped at the end.
+        assert_eq!(display_window(&line, Some(LONG_LINE * 2)), Some((LONG_LINE * 2 - LONG_LINE / 2, LONG_LINE * 2 + LONG_LINE / 2)));
+        assert_eq!(display_window(&line, Some(line.len())), Some((line.len() - LONG_LINE, line.len())));
+        // Never splits a multibyte char.
+        let wide = "é".repeat(LONG_LINE);
+        let (a, b) = display_window(&wide, Some(LONG_LINE + 1)).unwrap();
+        assert!(wide.is_char_boundary(a) && wide.is_char_boundary(b));
+    }
+
+    #[test]
+    fn clipping_keeps_colors_and_bytes() {
+        let spans = vec![("abc".to_string(), theme::fg()), ("defg".to_string(), theme::red())];
+        let clipped = clip_spans(&spans, 2, 5);
+        assert_eq!(clipped.iter().map(|(t, _)| t.as_str()).collect::<String>(), "cde");
+        assert_eq!(clipped[1].1, theme::red());
     }
 
     #[test]

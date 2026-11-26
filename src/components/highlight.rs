@@ -94,6 +94,9 @@ fn highlight_theme() -> std::sync::Arc<syntect::highlighting::Theme> {
         .clone()
 }
 
+/// Lines longer than this are not syntax-highlighted.
+const MAX_HIGHLIGHT_LINE: usize = 20_000;
+
 /// Highlights each line of `text` under the given syntax token and returns
 /// byte-aligned `(text, color)` spans (one vec per logical line).
 ///
@@ -108,6 +111,12 @@ pub fn highlight_source(text: &str, token: &str, fallback: Color) -> Vec<Vec<(St
 
     let mut lines = Vec::new();
     for line in text.lines() {
+        // Huge single lines (minified code, base64 data) are slow to tokenize
+        // and only ever shown clipped: leave them plain.
+        if line.len() > MAX_HIGHLIGHT_LINE {
+            lines.push(vec![(line.to_string(), fallback)]);
+            continue;
+        }
         match highlighter.highlight_line(line, &SS) {
             Ok(regions) => {
                 lines.push(

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use iocraft::prelude::*;
 
-use crate::components::raw_buffer::{RawBuffer, RawState};
+use crate::components::raw_buffer::{RawBuffer, RawState, clip_markers, clip_spans, display_window};
 use crate::theme;
 
 /// Properties for the [`SourceBlock`] component.
@@ -33,11 +33,24 @@ pub fn SourceBlock(props: &SourceBlockProps, _hooks: Hooks) -> impl Into<AnyElem
     element! {
         View(flex_direction: FlexDirection::Column) {
             #(props.lines.iter().map(|spans| {
-                let mut contents: Vec<MixedTextContent> = spans
+                // Very long lines (minified code, data URIs) show only their
+                // start; see `display_window`.
+                let line: String = spans.iter().map(|(t, _)| t.as_str()).collect();
+                let window = display_window(&line, None);
+                let shown = match window {
+                    Some((a, b)) => clip_spans(spans, a, b),
+                    None => spans.clone(),
+                };
+                let mut contents: Vec<MixedTextContent> = shown
                     .iter()
                     .filter(|(text, _)| !text.is_empty())
                     .map(|(text, color)| MixedTextContent::new(text.clone()).color(*color))
                     .collect();
+                if let Some((a, b)) = window {
+                    if let (_, Some(more)) = clip_markers(line.len(), a, b) {
+                        contents.push(MixedTextContent::new(more).color(theme::comment()));
+                    }
+                }
                 if contents.is_empty() {
                     contents.push(MixedTextContent::new(" "));
                 }
@@ -82,3 +95,4 @@ mod tests {
         assert_eq!(trimmed(rendered), trimmed(editing));
     }
 }
+

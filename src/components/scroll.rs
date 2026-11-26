@@ -239,7 +239,11 @@ pub fn estimate_block_height(block: &Block, content: &str, vw: Option<u32>) -> u
             .iter()
             .map(|spans| {
                 let text: String = spans.iter().map(|(t, _)| t.as_str()).collect();
-                wrapped_rows(&text, wrap_width).max(1)
+                // Long lines render clipped, plus a short marker.
+                match crate::components::raw_buffer::display_window(&text, None) {
+                    Some((a, b)) => wrapped_rows(&format!("{} … 99.9 MB more on this line", &text[a..b]), wrap_width),
+                    None => wrapped_rows(&text, wrap_width).max(1),
+                }
             })
             .sum(),
         Block::Math { display, .. } => {
