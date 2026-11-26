@@ -480,6 +480,7 @@ impl EditorState {
     /// - `:N` — jump to line number N
     /// - `:math` / `:math unicode` / `:math image` — toggle math rendering mode
     /// - `:serve` / `:browser` — serve markdown in the browser with live reload
+    /// - `:export` / `:export html` / `:export pdf` — write a rendered copy next to the file
     pub(crate) fn execute_command(&mut self) -> bool {
         let cmd = self.cmd_buf.clone();
         self.cmd_buf.clear();
@@ -583,6 +584,33 @@ impl EditorState {
                     }
                 }
                 self.needs_rerender = true;
+                false
+            }
+            "export" | "export html" | "export pdf" => {
+                let format = if cmd.trim().ends_with("pdf") {
+                    crate::export::Format::Pdf
+                } else {
+                    crate::export::Format::Html
+                };
+                let p = std::path::Path::new(&self.filename);
+                if self.filename.is_empty() || !p.is_file() {
+                    self.message = "E: No file to export".into();
+                } else if !crate::filetype::is_markdown(p) {
+                    self.message = "E: Only Markdown files can be exported".into();
+                } else {
+                    // Export what is on screen: write pending edits first.
+                    if self.modified {
+                        if let Err(e) = std::fs::write(&self.filename, self.buf.to_text()) {
+                            self.message = format!("E: {}", e);
+                            return false;
+                        }
+                        self.modified = false;
+                    }
+                    self.message = match crate::export::export_file(p, format, None) {
+                        Ok(out) => format!("Exported to {}", out.display()),
+                        Err(e) => format!("E: {}", e),
+                    };
+                }
                 false
             }
             other => {

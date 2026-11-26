@@ -174,20 +174,39 @@
           else { code.classList.add('hljs'); code.dataset.highlighted = 'yes'; }
         } catch { /* leave plain */ }
       }
-      if (pre.parentElement.classList.contains('codeblock')) return;
+      if (pre.parentElement.classList.contains('codeblock') || pre.parentElement.classList.contains('code-body')) return;
       const wrap = document.createElement('div');
       wrap.className = 'codeblock';
       const head = document.createElement('div');
       head.className = 'codeblock-head';
-      head.innerHTML = `<span>${lang || 'text'}</span><button class="btn" type="button" aria-label="Copy code">${icon('copy')}<span class="label">Copy</span></button>`;
+      // A whole file (rather than a fenced block) gets its name in the header
+      // and a line-number gutter.
+      const fileView = pre.parentElement.closest('.file-view');
+      const label = fileView
+        ? `${(body.dataset.rel || '').split('/').pop()} · ${fileView.dataset.lines} lines${lang && lang !== 'plaintext' ? ' · ' + lang : ''}`
+        : (lang || 'text');
+      head.innerHTML = `<span></span><button class="btn" type="button" aria-label="Copy code">${icon('copy')}<span class="label">Copy</span></button>`;
       $('button', head).addEventListener('click', async (e) => {
         await navigator.clipboard.writeText(code.textContent);
         const btn = e.currentTarget;
         btn.innerHTML = `${icon('check')}<span class="label">Copied</span>`;
         setTimeout(() => { btn.innerHTML = `${icon('copy')}<span class="label">Copy</span>`; }, 1500);
       });
+      head.firstChild.textContent = label;
       pre.replaceWith(wrap);
-      wrap.append(head, pre);
+      if (fileView) {
+        const n = Number(fileView.dataset.lines) || 1;
+        const gutter = document.createElement('div');
+        gutter.className = 'line-numbers';
+        gutter.setAttribute('aria-hidden', 'true');
+        gutter.textContent = Array.from({ length: n }, (_, i) => i + 1).join('\n');
+        const codeBody = document.createElement('div');
+        codeBody.className = 'code-body';
+        codeBody.append(gutter, pre);
+        wrap.append(head, codeBody);
+      } else {
+        wrap.append(head, pre);
+      }
     });
   }
 
@@ -280,6 +299,8 @@
       }
       body.dataset.rel = doc.body.dataset.rel || '';
       body.dataset.kind = doc.body.dataset.kind || '';
+      body.dataset.format = doc.body.dataset.format || '';
+      exportMenu.toggle(false);
       document.title = doc.title;
       if (push) history.pushState(null, '', url);
       markActive();
@@ -321,7 +342,74 @@
   async function copyMarkdown() {
     const text = editor.active ? $('#editor-input').value : ($('#source-code')?.textContent ?? '');
     await navigator.clipboard.writeText(text);
-    toast('Markdown copied');
+    toast(body.dataset.format === 'markdown' ? 'Markdown copied' : 'Copied');
+  }
+
+  // ── Export (Markdown → standalone HTML / PDF) ───────────────────────────
+  const exportUrl = (query) => '/export/' + encodeURI(body.dataset.rel || '') + '?' + query;
+  const exportMenu = {
+    get el() { return $('#export-menu'); },
+    toggle(force) {
+      const list = $('.menu-list', this.el);
+      const on = force ?? list.hidden;
+      list.hidden = !on;
+      $('[data-action="export-menu"]', this.el).setAttribute('aria-expanded', String(on));
+      if (on) $('.menu-item', list)?.focus();
+    },
+  };
+  function canExport() {
+    if (body.dataset.format === 'markdown') return true;
+    toast('Export works on Markdown files');
+    return false;
+  }
+  function download(url) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '';
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+  function warnUnsaved() {
+    if (editor.dirty) toast('Exporting the saved file — save to include your edits');
+  }
+  function exportHtml() {
+    if (!canExport()) return;
+    warnUnsaved();
+    download(exportUrl('format=html'));
+  }
+  function exportPrint() {
+    if (!canExport()) return;
+    warnUnsaved();
+    window.open(exportUrl('format=html&print=1'), '_blank', 'noopener');
+  }
+  async function exportPdf() {
+    if (!canExport()) return;
+    warnUnsaved();
+    setLive('busy', 'Exporting');
+    try {
+      const res = await fetch(exportUrl('format=pdf'));
+      if (res.status === 501) {
+        // No headless browser on this machine: print to PDF from here instead.
+        toast('Choose “Save as PDF” in the print dialog');
+        exportPrint();
+        return;
+      }
+      if (!res.ok) throw new Error(await res.text());
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = (body.dataset.rel || 'document').split('/').pop().replace(/\.[^.]+$/, '') + '.pdf';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      toast('PDF exported');
+    } catch (e) {
+      console.error('PDF export failed:', e);
+      toast('PDF export failed — opening print view');
+      exportPrint();
+    } finally {
+      setLive('', 'Live');
+    }
   }
 
   // ── Editor with live preview ────────────────────────────────────────────
@@ -343,7 +431,7 @@
       this.state('Saved');
     },
     toggle(force) {
-      if (body.dataset.kind !== 'file') { toast('Open a Markdown file to edit it'); return; }
+      if (body.dataset.kind !== 'file' || !['markdown', 'code'].includes(body.dataset.format)) { toast('Open a Markdown or text file to edit it'); return; }
       const on = force ?? !this.active;
       if (!on && this.dirty && !confirm('Discard unsaved changes?')) return;
       this.active = on;
@@ -425,8 +513,13 @@
       else if (a === 'shortcuts') $('#shortcuts').showModal();
       else if (a === 'close-dialog') $('#shortcuts').close();
       else if (a === 'preview-tab') body.classList.toggle('preview-tab');
+      else if (a === 'export-menu') exportMenu.toggle();
+      else if (a === 'export-html') { exportMenu.toggle(false); exportHtml(); }
+      else if (a === 'export-pdf') { exportMenu.toggle(false); exportPdf(); }
+      else if (a === 'export-print') { exportMenu.toggle(false); exportPrint(); }
       return;
     }
+    if (!e.target.closest('#export-menu')) exportMenu.toggle(false);
     const link = e.target.closest('a[href]');
     if (!link || e.metaKey || e.ctrlKey || e.shiftKey || link.target === '_blank') return;
     const href = link.getAttribute('href');
@@ -472,7 +565,8 @@
     if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); editor.save(); return; }
     if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); if (narrow()) toggleSidebar(true); filter.focus(); filter.select(); return; }
     if (e.key === 'Escape') {
-      if (body.classList.contains('sidebar-open')) toggleSidebar(false);
+      if (!$('.menu-list', exportMenu.el).hidden) exportMenu.toggle(false);
+      else if (body.classList.contains('sidebar-open')) toggleSidebar(false);
       return;
     }
     if (typing() || mod || e.altKey) return;
@@ -483,6 +577,7 @@
       case 'r': toggleSource(); break;
       case 't': toggleTheme(); break;
       case 'c': copyMarkdown(); break;
+      case 'x': if (canExport()) exportMenu.toggle(); break;
       case '?': $('#shortcuts').showModal(); break;
     }
   });

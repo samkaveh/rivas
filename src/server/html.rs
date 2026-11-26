@@ -4,7 +4,7 @@
 
 use crate::server::renderer::{escape_html, url_encode_path};
 
-const PAGE_CSS: &str = include_str!("assets/page.css");
+pub const PAGE_CSS: &str = include_str!("assets/page.css");
 const PAGE_JS: &str = include_str!("assets/page.js");
 
 /// Inline SVG icons (Lucide-style strokes, MIT). One consistent visual
@@ -28,6 +28,8 @@ pub fn icon(name: &str) -> &'static str {
         "chevron" => r#"<svg class="icon chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>"#,
         "info" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>"#,
         "keyboard" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>"#,
+        "binary" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 12v6M9 15l3 3 3-3"/></svg>"#,
+        "download" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>"#,
         _ => "",
     }
 }
@@ -62,6 +64,7 @@ pub fn build_page_html(
     content_html: &str,
     raw_markdown: &str,
     is_dir_view: bool,
+    format: &str,
 ) -> String {
     let escaped_title = escape_html(title);
     let escaped_rel = escape_html(current_rel);
@@ -94,7 +97,7 @@ pub fn build_page_html(
 <script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
 <style>{PAGE_CSS}</style>
 </head>
-<body data-rel="{escaped_rel}" data-kind="{kind}">
+<body data-rel="{escaped_rel}" data-kind="{kind}" data-format="{format}">
 <div id="progress" aria-hidden="true"></div>
 
 <aside class="sidebar" id="sidebar" aria-label="Files">
@@ -125,7 +128,15 @@ pub fn build_page_html(
     <div class="actions">
       <span class="live hide-narrow" id="live" title="Live reload"><span class="dot"></span><span class="label">Live</span></span>
       <button class="btn icon-only" id="theme-btn" data-action="theme" title="Toggle theme (t)"><span class="only-light">{moon}</span><span class="only-dark">{sun}</span></button>
-      <button class="btn icon-only hide-narrow" data-action="copy" aria-label="Copy Markdown" title="Copy Markdown (c)">{copy}</button>
+      <div class="menu" id="export-menu">
+        <button class="btn" data-action="export-menu" aria-haspopup="menu" aria-expanded="false" title="Export (x)">{download}<span class="label">Export</span></button>
+        <div class="menu-list" role="menu" hidden>
+          <button class="menu-item" role="menuitem" data-action="export-html">HTML file<span>Self-contained page</span></button>
+          <button class="menu-item" role="menuitem" data-action="export-pdf">PDF<span>Rendered for print</span></button>
+          <button class="menu-item" role="menuitem" data-action="export-print">Print…<span>Browser print dialog</span></button>
+        </div>
+      </div>
+      <button class="btn icon-only hide-narrow" data-action="copy" aria-label="Copy source" title="Copy source (c)">{copy}</button>
       <button class="btn" id="source-btn" data-action="source" aria-pressed="false" title="View source (r)">{code}<span class="label">Source</span></button>
       <button class="btn outline" id="edit-btn" data-action="edit" aria-pressed="false" title="Edit (e)">{edit}<span class="label">Edit</span></button>
     </div>
@@ -162,7 +173,8 @@ pub fn build_page_html(
     <dt><kbd>e</kbd></dt><dd>Edit with live preview</dd>
     <dt><kbd>⌘S</kbd></dt><dd>Save while editing</dd>
     <dt><kbd>r</kbd></dt><dd>View Markdown source</dd>
-    <dt><kbd>c</kbd></dt><dd>Copy Markdown</dd>
+    <dt><kbd>c</kbd></dt><dd>Copy source</dd>
+    <dt><kbd>x</kbd></dt><dd>Export as HTML or PDF</dd>
     <dt><kbd>t</kbd></dt><dd>Toggle light / dark</dd>
     <dt><kbd>?</kbd></dt><dd>This list</dd>
   </dl>
@@ -188,6 +200,7 @@ pub fn build_page_html(
         save = i("save"),
         check = i("check"),
         info = i("info"),
+        download = i("download"),
     )
 }
 
@@ -206,10 +219,11 @@ mod tests {
 
     #[test]
     fn page_embeds_assets_and_escapes() {
-        let html = build_page_html("<t>", "ws", "a.md", "", "<p>x</p>", "<raw>", false);
+        let html = build_page_html("<t>", "ws", "a.md", "", "<p>x</p>", "<raw>", false, "markdown");
         assert!(html.contains("&lt;t&gt; · rivas"));
         assert!(html.contains("&lt;raw&gt;"));
         assert!(html.contains(".markdown-body"));
         assert!(html.contains("data-kind=\"file\""));
+        assert!(html.contains("data-format=\"markdown\""));
     }
 }

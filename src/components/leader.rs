@@ -32,6 +32,10 @@ pub enum LeaderAction {
     ToggleMath,
     /// Serve the workspace and open it in the browser (`:serve`).
     Serve,
+    /// Export the Markdown file as standalone HTML (`:export html`).
+    ExportHtml,
+    /// Export the Markdown file as PDF (`:export pdf`).
+    ExportPdf,
     /// Enlarge images, diagrams and formulas (same as `]`).
     GrowGraphics,
     /// Shrink images, diagrams and formulas (same as `[`).
@@ -66,6 +70,12 @@ const FILE: &[LeaderEntry] = &[
     LeaderEntry { key: 'e', label: "Explorer", kind: Action(A::Explorer) },
     LeaderEntry { key: 'w', label: "Save", kind: Action(A::Save) },
     LeaderEntry { key: 'b', label: "Open in browser", kind: Action(A::Serve) },
+    LeaderEntry { key: 'x', label: "export", kind: Group(EXPORT) },
+];
+
+const EXPORT: &[LeaderEntry] = &[
+    LeaderEntry { key: 'h', label: "HTML (self-contained)", kind: Action(A::ExportHtml) },
+    LeaderEntry { key: 'p', label: "PDF", kind: Action(A::ExportPdf) },
 ];
 
 const UI: &[LeaderEntry] = &[

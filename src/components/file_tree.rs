@@ -279,7 +279,12 @@ pub fn FileTreePanel(props: &FileTreePanelProps) -> impl Into<AnyElement<'static
                     } else {
                         ""
                     };
-                    let is_text = !node.is_dir && is_markdown(&node.name);
+                    // Everything rivas can open reads at full strength;
+                    // images and binaries are dimmed.
+                    let is_text = !node.is_dir && matches!(
+                        crate::filetype::kind_of(Path::new(&node.name)),
+                        crate::filetype::FileKind::Markdown | crate::filetype::FileKind::Text
+                    );
                     let color = if is_current {
                         theme::blue()
                     } else if node.is_dir || is_text {
@@ -336,10 +341,9 @@ pub fn FileTreePanel(props: &FileTreePanelProps) -> impl Into<AnyElement<'static
     .into_any()
 }
 
-/// Whether a file is one rivas opens as a document.
+/// Whether a file is a Markdown document (ranked first in search results).
 fn is_markdown(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx") || lower.ends_with(".txt")
+    crate::filetype::is_markdown(Path::new(name))
 }
 
 /// Depth of a visible row = number of ancestor directories above it.

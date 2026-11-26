@@ -205,6 +205,8 @@ pub fn block_gap(next: Option<&Block>, tight: bool) -> u32 {
     match next {
         None => 0,
         Some(_) if tight => 0,
+        // Chunks of a source file continue each other line for line.
+        Some(Block::Source { .. }) => 0,
         Some(Block::Heading { level, .. }) if *level <= 2 => 2,
         Some(_) => 1,
     }
@@ -233,6 +235,13 @@ pub fn estimate_block_height(block: &Block, content: &str, vw: Option<u32>) -> u
         }
         // Header row (language label) + code lines + bottom padding row.
         Block::Code { code, .. } => code.lines().count().max(1) as u32 + 2,
+        Block::Source { lines, .. } => lines
+            .iter()
+            .map(|spans| {
+                let text: String = spans.iter().map(|(t, _)| t.as_str()).collect();
+                wrapped_rows(&text, wrap_width).max(1)
+            })
+            .sum(),
         Block::Math { display, .. } => {
             let cache_key = format!("math:{}:{}:{}", vw.unwrap_or(100), display, content);
             IMAGE_HEIGHT_CACHE

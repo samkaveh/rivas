@@ -10,6 +10,8 @@ mod assets;
 mod components;
 mod debug;
 mod document;
+mod export;
+mod filetype;
 mod lib_file_cache;
 mod output;
 mod server;
@@ -93,6 +95,17 @@ struct Cli {
     /// Do not automatically open the browser when serving
     #[arg(long)]
     no_open: bool,
+    /// Export the Markdown file as a rendered document instead of viewing it
+    /// (also `rivas export FILE`)
+    #[arg(long)]
+    export: bool,
+    /// Export format: `html` (self-contained page) or `pdf` (needs
+    /// Chrome/Chromium/Edge/Brave). Defaults to the `--output` extension, else html.
+    #[arg(long, value_enum)]
+    format: Option<crate::export::Format>,
+    /// Where to write the export (default: next to the source file)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
 }
 
 /// Whether debug JSON logging is enabled (from --debug or --debug-json-only)
@@ -117,17 +130,33 @@ fn find_initial_file_in_dir(dir: &std::path::Path) -> (Option<PathBuf>, String) 
 fn main() -> Result<()> {
     env_logger::init();
 
-    // Support `rivas serve [path] [options]` by converting first argument "serve" to "--serve"
+    // Support `rivas serve [path] [options]` and `rivas export <file> [options]`
+    // by converting the first argument to its flag.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let mut rewritten_args = Vec::new();
     for (i, arg) in args.iter().enumerate() {
         if i == 1 && arg == "serve" {
             rewritten_args.push(std::ffi::OsString::from("--serve"));
+        } else if i == 1 && arg == "export" {
+            rewritten_args.push(std::ffi::OsString::from("--export"));
         } else {
             rewritten_args.push(arg.clone());
         }
     }
     let cli = Cli::parse_from(rewritten_args);
+
+    if cli.export {
+        let Some(source) = cli.file.as_deref() else {
+            anyhow::bail!("Usage: rivas export <FILE.md> [--format html|pdf] [-o OUTPUT]");
+        };
+        let format = cli
+            .format
+            .or_else(|| cli.output.as_deref().and_then(crate::export::Format::from_path))
+            .unwrap_or(crate::export::Format::Html);
+        let written = crate::export::export_file(source, format, cli.output.as_deref())?;
+        println!("Exported {} → {}", source.display(), written.display());
+        return Ok(());
+    }
 
     if cli.serve {
         let input_path = cli.file.unwrap_or_else(|| PathBuf::from("."));

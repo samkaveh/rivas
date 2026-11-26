@@ -253,7 +253,10 @@ fn collect_mtimes(dir: &Path, out: &mut HashMap<PathBuf, SystemTime>) {
             }
             if path.is_dir() {
                 collect_mtimes(&path, out);
-            } else if path.extension().map_or(false, |ext| ext == "md" || ext == "markdown") {
+            } else if matches!(
+                crate::filetype::kind_of(&path),
+                crate::filetype::FileKind::Markdown | crate::filetype::FileKind::Text
+            ) {
                 if let Ok(meta) = entry.metadata() {
                     if let Ok(mtime) = meta.modified() {
                         out.insert(path, mtime);
@@ -308,7 +311,12 @@ fn handle_connection(
             Some(rel) if allowed && len <= 32 * 1024 * 1024 => {
                 let mut body = vec![0u8; len];
                 reader.read_exact(&mut body)?;
-                let html = render_markdown_to_html(&String::from_utf8_lossy(&body), &rel);
+                let text = String::from_utf8_lossy(&body);
+                let html = if renderer::is_markdown_name(&rel) {
+                    render_markdown_to_html(&text, &rel)
+                } else {
+                    renderer::render_code_to_html(&text, &rel)
+                };
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n",
                     html.len()
@@ -361,8 +369,16 @@ fn handle_connection(
         };
         let marked = headers.contains_key("x-rivas-save");
         let target = rel.as_deref().and_then(|r| safe_join(root_dir, r));
+        // Only files rivas shows as text: Markdown, or source/plain text
+        // that really is text on disk (never images or binaries).
         let writable = target.as_ref().is_some_and(|p| {
-            p.is_file() && renderer::is_markdown_name(&p.to_string_lossy())
+            use crate::filetype::FileKind;
+            p.is_file()
+                && match crate::filetype::kind_of(p) {
+                    FileKind::Markdown => true,
+                    FileKind::Text => fs::read(p).is_ok_and(|b| crate::filetype::looks_like_text(&b)),
+                    _ => false,
+                }
         });
         if rel.is_none() {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found");
@@ -406,6 +422,7 @@ fn handle_connection(
 
     // Strip query string
     let path = full_path.split('?').next().unwrap_or(full_path);
+    let query = full_path.split_once('?').map_or("", |(_, q)| q);
     let decoded_path = url_decode(path);
 
     // Security check: reject parent path traversal
@@ -474,12 +491,23 @@ fn handle_connection(
         }
 
         if file_path.is_file() {
-            return serve_markdown_page(&mut stream, root_dir, &file_path, rel);
+            return serve_file_page(&mut stream, root_dir, &file_path, rel);
         }
 
         let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
         let _ = stream.write_all(resp.as_bytes());
         return Ok(());
+    }
+
+    // GET /export/<rel>?format=html|pdf[&print=1] — the Markdown file as a
+    // standalone rendered document (a download, or with `print=1` a page
+    // that opens the print dialog).
+    if let Some(rel) = decoded_path.strip_prefix("/export/") {
+        let Some(file_path) = safe_join(root_dir, rel) else {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden");
+            return Ok(());
+        };
+        return serve_export(&mut stream, &file_path, query);
     }
 
     if let Some(rel) = decoded_path.strip_prefix("/raw/") {
@@ -504,14 +532,130 @@ fn handle_connection(
     Ok(())
 }
 
-fn serve_markdown_page(
+/// Value of `key` in a URL query string (`a=1&b=2`).
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('=').or(Some((kv, ""))))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+fn write_response(stream: &mut TcpStream, status: &str, headers: &str, body: &[u8]) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nCache-Control: no-store\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    Ok(())
+}
+
+fn serve_export(stream: &mut TcpStream, file_path: &Path, query: &str) -> Result<()> {
+    use crate::export::{Format, Presentation, html_to_pdf, render_standalone};
+    if !file_path.is_file() || !crate::filetype::is_markdown(file_path) {
+        return write_response(stream, "404 Not Found", "Content-Type: text/plain\r\n", b"Only Markdown files can be exported");
+    }
+    let format = match query_param(query, "format") {
+        Some("pdf") => Format::Pdf,
+        _ => Format::Html,
+    };
+    let print = query_param(query, "print").is_some_and(|v| v == "1");
+    let markdown = fs::read_to_string(file_path)?;
+    let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let presentation = match (format, print) {
+        (_, true) => Presentation::PrintDialog,
+        (Format::Pdf, _) => Presentation::Paper,
+        (Format::Html, _) => Presentation::Screen,
+    };
+    let html = render_standalone(&markdown, file_path, dir, format, presentation);
+    let stem = file_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "document".to_string());
+    // Keep the download name header-safe.
+    let safe: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "-_. ".contains(c) { c } else { '_' })
+        .collect();
+
+    match format {
+        Format::Html if print => write_response(stream, "200 OK", "Content-Type: text/html; charset=utf-8\r\n", html.as_bytes()),
+        Format::Html => write_response(
+            stream,
+            "200 OK",
+            &format!("Content-Type: text/html; charset=utf-8\r\nContent-Disposition: attachment; filename=\"{safe}.html\"\r\n"),
+            html.as_bytes(),
+        ),
+        Format::Pdf => {
+            if crate::export::find_browser().is_none() {
+                return write_response(stream, "501 Not Implemented", "Content-Type: text/plain\r\n", b"No Chromium-family browser found for PDF export");
+            }
+            let out = std::env::temp_dir().join(format!("rivas-{}-{safe}.pdf", std::process::id()));
+            let result = html_to_pdf(&html, &out).and_then(|_| Ok(fs::read(&out)?));
+            let _ = fs::remove_file(&out);
+            match result {
+                Ok(pdf) => write_response(
+                    stream,
+                    "200 OK",
+                    &format!("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"{safe}.pdf\"\r\n"),
+                    &pdf,
+                ),
+                Err(e) => write_response(stream, "500 Internal Server Error", "Content-Type: text/plain\r\n", e.to_string().as_bytes()),
+            }
+        }
+    }
+}
+
+/// Serves `/view/<file>`: Markdown rendered, source and text files
+/// highlighted, images displayed, and anything else offered as a download.
+fn serve_file_page(
     stream: &mut TcpStream,
     root_dir: &Path,
     file_path: &Path,
     rel_path: &str,
 ) -> Result<()> {
-    let markdown = fs::read_to_string(file_path)?;
-    let content_html = render_markdown_to_html(&markdown, rel_path);
+    use crate::filetype::FileKind;
+    let raw_url = format!("/raw/{}", renderer::url_encode_path(rel_path));
+    let name = file_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "File".to_string());
+
+    let (format, content_html, source) = match crate::filetype::kind_of(file_path) {
+        FileKind::Markdown => {
+            let markdown = fs::read_to_string(file_path)?;
+            ("markdown", render_markdown_to_html(&markdown, rel_path), markdown)
+        }
+        FileKind::Image => (
+            "image",
+            format!(
+                r#"<figure class="file-image"><img src="{raw_url}" alt="{}"><figcaption>{}</figcaption></figure>"#,
+                renderer::escape_html(&name),
+                renderer::escape_html(&name)
+            ),
+            String::new(),
+        ),
+        kind => {
+            let bytes = fs::read(file_path)?;
+            if kind == FileKind::Text && crate::filetype::looks_like_text(&bytes) {
+                let text = String::from_utf8(bytes).unwrap_or_default();
+                ("code", renderer::render_code_to_html(&text, rel_path), text)
+            } else {
+                let size = bytes.len();
+                (
+                    "binary",
+                    format!(
+                        r#"<div class="file-binary">{}<h1>{}</h1><p>This is a binary file ({}), so it can't be shown as text.</p><p><a class="btn outline" href="{raw_url}" target="_blank" rel="noopener">Open raw file</a></p></div>"#,
+                        html::icon("binary"),
+                        renderer::escape_html(&name),
+                        human_size(size)
+                    ),
+                    String::new(),
+                )
+            }
+        }
+    };
 
     let tree = build_tree(root_dir, root_dir);
     let sidebar_html = tree
@@ -519,28 +663,28 @@ fn serve_markdown_page(
         .map(|t| render_sidebar_html(t, rel_path, true))
         .unwrap_or_default();
 
-    let title = file_path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Markdown View".to_string());
-
     let page_html = html::build_page_html(
-        &title,
+        &name,
         &workspace_name(root_dir),
         rel_path,
         &sidebar_html,
         &content_html,
-        &markdown,
+        &source,
         false,
+        format,
     );
+    write_response(stream, "200 OK", "Content-Type: text/html; charset=utf-8\r\n", page_html.as_bytes())
+}
 
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n\r\n",
-        page_html.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(page_html.as_bytes())?;
-    Ok(())
+fn human_size(bytes: usize) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 fn serve_directory_dashboard(
@@ -574,15 +718,13 @@ fn serve_directory_dashboard(
         for (is_dir, name, path) in list {
             let item_rel = path.strip_prefix(root_dir).unwrap_or(&path);
             let item_rel_str = item_rel.to_string_lossy();
-            let is_md = name.ends_with(".md") || name.ends_with(".markdown");
+            let kind = crate::filetype::kind_of(&path);
             let icon = if is_dir {
                 html::icon("folder")
-            } else if is_md {
-                html::icon("file")
             } else {
-                html::icon("image")
+                renderer::file_icon(kind)
             };
-            let link = if is_dir || is_md {
+            let link = if is_dir || kind != crate::filetype::FileKind::Binary {
                 format!("/view/{}", renderer::url_encode_path(&item_rel_str))
             } else {
                 format!("/raw/{}", renderer::url_encode_path(&item_rel_str))
@@ -608,7 +750,7 @@ fn serve_directory_dashboard(
     };
 
     let content_html = format!(
-        r#"<div class="dir-head"><h1>{}</h1><p>No README here — pick a document to open.</p></div>
+        r#"<div class="dir-head"><h1>{}</h1><p>No README here — pick a file to open.</p></div>
 <div class="dir-grid">
 {}
 </div>"#,
@@ -624,6 +766,7 @@ fn serve_directory_dashboard(
         &content_html,
         "",
         true,
+        "dir",
     );
 
     let header = format!(
@@ -664,23 +807,7 @@ fn serve_static_file(stream: &mut TcpStream, path: &Path) -> Result<()> {
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "pdf" => "application/pdf",
-        "css" => "text/css; charset=utf-8",
-        "js" => "application/javascript; charset=utf-8",
-        "json" => "application/json",
-        "html" | "htm" => "text/html; charset=utf-8",
-        "md" | "markdown" => "text/markdown; charset=utf-8",
-        "mp4" => "video/mp4",
-        "mp3" => "audio/mpeg",
-        _ => "application/octet-stream",
-    }
+    crate::filetype::mime_type(path)
 }
 
 pub fn find_default_markdown(dir: &Path) -> Option<PathBuf> {
