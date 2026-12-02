@@ -31,9 +31,6 @@ pub fn build_tree(dir: &Path, root: &Path) -> Option<TreeNode> {
                     }
                     let ft = e.file_type().ok()?;
                     let is_dir = ft.is_dir() || (ft.is_symlink() && e.path().is_dir());
-                    if !is_dir && !is_markdown_or_asset(&fname) {
-                        return None;
-                    }
                     Some((is_dir, fname, e.path()))
                 })
                 .collect();
@@ -91,18 +88,6 @@ fn is_ignored_name(name: &str) -> bool {
     )
 }
 
-fn is_markdown_or_asset(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.ends_with(".md")
-        || lower.ends_with(".markdown")
-        || lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".svg")
-        || lower.ends_with(".webp")
-}
-
 /// Whether a file name is a Markdown document the viewer renders.
 pub fn is_markdown_name(name: &str) -> bool {
     let lower = name.to_lowercase();
@@ -138,36 +123,79 @@ pub fn render_sidebar_html(node: &TreeNode, current_active: &str, is_root: bool)
         }
         html.push_str("</div></details>\n");
     } else {
-        let is_md = is_markdown_name(&node.name);
+        use crate::filetype::FileKind;
+        let kind = crate::filetype::kind_of(Path::new(&node.name));
+        let viewable = kind != FileKind::Binary;
         let is_active = node.rel_path == current_active;
         let mut cls = String::from("tree-row tree-file");
         if is_active {
             cls.push_str(" active");
         }
-        if !is_md {
+        if kind == FileKind::Binary {
             cls.push_str(" muted");
         }
-        let link = if is_md {
+        let link = if viewable {
             format!("/view/{}", url_encode_path(&node.rel_path))
         } else {
             format!("/raw/{}", url_encode_path(&node.rel_path))
         };
-        let target = if is_md { "" } else { r#" target="_blank" rel="noopener""# };
+        let target = if viewable { "" } else { r#" target="_blank" rel="noopener""# };
         html.push_str(&format!(
             r#"<a href="{link}" class="{cls}" data-path="{}" title="{}"{target}>{}<span class="name">{}</span></a>
 "#,
             escape_html(&node.rel_path),
             escape_html(&node.rel_path),
-            if is_md { icon("file") } else { icon("image") },
+            file_icon(kind),
             escape_html(&node.name)
         ));
     }
     html
 }
 
+/// Sidebar/dashboard icon for a kind of file.
+pub fn file_icon(kind: crate::filetype::FileKind) -> &'static str {
+    use crate::filetype::FileKind;
+    use crate::server::html::icon;
+    match kind {
+        FileKind::Markdown => icon("file"),
+        FileKind::Text => icon("code"),
+        FileKind::Image => icon("image"),
+        FileKind::Binary => icon("binary"),
+    }
+}
+
+/// Renders a source or plain-text file as a highlightable code view.
+pub fn render_code_to_html(text: &str, rel_path: &str) -> String {
+    let lang = crate::filetype::hljs_language(Path::new(rel_path));
+    let lines = text.lines().count().max(1);
+    format!(
+        r#"<div class="file-view" data-lines="{lines}"><pre><code class="language-{}">{}</code></pre></div>"#,
+        escape_html(&lang),
+        escape_html(text)
+    )
+}
+
 /// Renders markdown source into HTML with pulldown-cmark, rewriting relative image
 /// URLs to `/raw/...` and relative `.md` links to `/view/...`, and handling math tags.
 pub fn render_markdown_to_html(markdown: &str, current_file_rel: &str) -> String {
+    let cur_parent = Path::new(current_file_rel)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    render_markdown_with(
+        markdown,
+        |url| rewrite_image_url(url, cur_parent),
+        |url| rewrite_link_url(url, cur_parent),
+    )
+}
+
+/// Renders markdown to HTML, passing every image and link destination through
+/// the given rewriters (the server points them at its routes; an export
+/// inlines images instead).
+pub fn render_markdown_with(
+    markdown: &str,
+    image_url: impl Fn(&str) -> String,
+    link_url: impl Fn(&str) -> String,
+) -> String {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
@@ -177,10 +205,6 @@ pub fn render_markdown_to_html(markdown: &str, current_file_rel: &str) -> String
         | Options::ENABLE_GFM;
 
     let parser = Parser::new_ext(markdown, options);
-
-    let cur_parent = Path::new(current_file_rel)
-        .parent()
-        .unwrap_or_else(|| Path::new(""));
 
     let mut transformed_events = Vec::new();
 
@@ -192,7 +216,7 @@ pub fn render_markdown_to_html(markdown: &str, current_file_rel: &str) -> String
                 title,
                 id,
             }) => {
-                let rewritten = rewrite_image_url(&dest_url, cur_parent);
+                let rewritten = image_url(&dest_url);
                 transformed_events.push(Event::Start(Tag::Image {
                     link_type,
                     dest_url: CowStr::Boxed(rewritten.into_boxed_str()),
@@ -206,7 +230,7 @@ pub fn render_markdown_to_html(markdown: &str, current_file_rel: &str) -> String
                 title,
                 id,
             }) => {
-                let rewritten = rewrite_link_url(&dest_url, cur_parent);
+                let rewritten = link_url(&dest_url);
                 transformed_events.push(Event::Start(Tag::Link {
                     link_type,
                     dest_url: CowStr::Boxed(rewritten.into_boxed_str()),

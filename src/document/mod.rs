@@ -4,3 +4,5 @@ pub mod cache;
 pub mod model;
 /// Markdown parser that converts source text into a [`Document`](model::Document).
 pub mod parser;
+/// Splits non-Markdown files into highlighted [`Block::Source`](model::Block::Source) chunks.
+pub mod source;

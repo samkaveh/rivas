@@ -13,6 +13,7 @@ use crate::components::scroll::{
 use crate::debug;
 use crate::document::cache::ParseCache;
 use crate::document::parser::parse_markdown;
+use crate::document::source::parse_source;
 use crate::theme;
 
 /// Properties for the [`Document`] component.
@@ -136,12 +137,35 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
 
     // Use parse cache to memoize markdown parsing
     let cache = hooks.use_ref(|| ParseCache::new());
+    // Source files: the highlighted chunks depend on the text, the grammar and
+    // the theme, so they get their own single-entry cache.
+    let source_cache = hooks.use_ref(|| None::<(u64, crate::document::model::Document)>);
     let current_content = editor_state
         .read()
         .as_ref()
         .map(|s| s.buf.to_text())
         .unwrap_or_default();
-    let doc = if let Some(cached_doc) = cache.read().get(&current_content) {
+    let source_token = (props.file_path.is_file() && !crate::filetype::is_markdown(&props.file_path))
+        .then(|| crate::filetype::syntect_token(&props.file_path));
+    let doc = if let Some(token) = &source_token {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        current_content.hash(&mut hasher);
+        token.hash(&mut hasher);
+        theme::index().hash(&mut hasher);
+        let key = hasher.finish();
+        let cached = source_cache
+            .read()
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, d)| d.clone());
+        cached.unwrap_or_else(|| {
+            let parsed = parse_source(&current_content, token);
+            let mut source_cache = source_cache.clone();
+            source_cache.set(Some((key, parsed.clone())));
+            parsed
+        })
+    } else if let Some(cached_doc) = cache.read().get(&current_content) {
         cached_doc
     } else {
         let parsed = parse_markdown(&current_content);
@@ -447,6 +471,8 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     LeaderAction::ForceQuit => quit = editor_cmd("q!", &mut editor_state),
                     LeaderAction::ToggleMath => quit = editor_cmd("math", &mut editor_state),
                     LeaderAction::Serve => quit = editor_cmd("serve", &mut editor_state),
+                    LeaderAction::ExportHtml => quit = editor_cmd("export html", &mut editor_state),
+                    LeaderAction::ExportPdf => quit = editor_cmd("export pdf", &mut editor_state),
                     LeaderAction::GrowGraphics => adjust_graphics(0.25),
                     LeaderAction::ShrinkGraphics => adjust_graphics(-0.25),
                     LeaderAction::Keymaps => show_help.set(true),

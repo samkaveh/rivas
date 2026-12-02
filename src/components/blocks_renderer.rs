@@ -14,6 +14,7 @@ use crate::components::scroll::{
     Viewport, block_gap, build_cumulative_heights, compute_scroll_into_view_target,
     estimate_block_height, find_cursor_block, visible_range_with_cursor,
 };
+use crate::components::source_block::SourceBlock;
 use crate::components::table_block::TableBlock;
 use crate::components::thematic_break::ThematicBreak;
 use crate::debug;
@@ -170,6 +171,7 @@ fn render_block_element(
         Block::Image { alt, url, title, .. } => element!{Image(url: url.clone(), file_path: file_path.clone(), title: title.clone(), alt: Some(alt.clone()), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
         Block::Html { content, .. } => element!{HtmlBlock(content: content.clone(), file_path: Some(file_path.clone()), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
         Block::FootnoteDefinition { label, children, .. } => element!{FootnoteBlock(label: label.clone(), children: children.clone(), file_path: Some(file_path.clone()), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
+        Block::Source { lines, .. } => element!{SourceBlock(lines: lines.clone(), raw: raw.clone())}.into_any(),
     }
 }
 
@@ -432,7 +434,10 @@ pub fn BlocksRenderer(
                     // them from the next block; don't show those as empty
                     // source rows unless the cursor is actually on them.
                     let rel_off = off.saturating_sub(span.0);
-                    while text.ends_with('\n') && (!is_cursor_here || rel_off < text.len()) {
+                    // Source chunks show every line, blank ones included:
+                    // they are the content, not the gap between blocks.
+                    let is_source = matches!(block, Block::Source { .. });
+                    while !is_source && text.ends_with('\n') && (!is_cursor_here || rel_off < text.len()) {
                         text = &text[..text.len() - 1];
                     }
                     let text_end = span.0 + text.len();
@@ -482,6 +487,7 @@ pub fn BlocksRenderer(
                         Block::ThematicBreak { .. } => ("---".to_string(), theme::dbg_break()),
                         Block::Html { .. } => ("HTML".to_string(), theme::dbg_html()),
                         Block::FootnoteDefinition { .. } => ("FN".to_string(), theme::dbg_quote()),
+                        Block::Source { .. } => ("Src".to_string(), theme::dbg_code()),
                     };
                     let est_h = estimate_block_height(block, &props.content, vw);
                     debug::log_event(&debug::DebugEvent::BlockLayout {

@@ -25,6 +25,8 @@ protocol.
 - Vim-style editing in place: the block under the cursor switches to its highlighted Markdown source, everything else stays rendered.
 - A LazyVim-style `Space` menu that lists every action, so nothing has to be memorized.
 - Vim-style keyboard navigation in the rendered viewer.
+- Any text file, not just Markdown: source code, configs and plain text open syntax-highlighted (and editable) in the terminal and the browser; the browser also shows images.
+- Export Markdown as a self-contained HTML page or a PDF (`rivas export notes.md`, `:export pdf`, or the browser's Export menu).
 
 ![demo of rivas features](./rivas_demo_short.gif)
 
@@ -99,7 +101,7 @@ group; `Backspace` goes back a level and `Esc` closes the menu.
 | `Space e` | Explorer: show, focus or hide |
 | `Space /` | Search the document |
 | `Space w` | Save |
-| `Space f …` | File: `f` find, `e` explorer, `w` save, `b` open in browser |
+| `Space f …` | File: `f` find, `e` explorer, `w` save, `b` open in browser, `x h` / `x p` export HTML / PDF |
 | `Space u …` | UI: `t` next theme, `m` math mode, `+` / `-` graphics size |
 | `Space q …` | Quit: `q` quit, `w` save and quit, `!` quit without saving |
 | `Space ?` | Full keyboard reference (also `F1` or `:help`) |
@@ -123,6 +125,7 @@ explorer has focus.
 ```sh
 rivas [OPTIONS] [PATH]
 rivas serve [OPTIONS] [PATH]
+rivas export [--format html|pdf] [-o OUTPUT] FILE.md
 ```
 
 | Option | Description |
@@ -135,6 +138,8 @@ rivas serve [OPTIONS] [PATH]
 | `-t, --theme <THEME>` | Color theme: `tokyo-night` (default), `dracula`, `nord`, `gruvbox-dark`, `catppuccin-mocha`, or `solarized-light`. Can also be switched at runtime with `Ctrl+T`. |
 | `--cell-width <PX>` | Override the pixel width of a terminal cell. Graphics are shown at their natural size mapped onto this cell, so this grows/shrinks images, diagrams, and formulas. Use to correct a terminal whose `TIOCGWINSZ` pixel size is wrong (e.g., a secondary display). If only one axis is given, the other defaults to its standard value (16). |
 | `--cell-height <PX>` | Override the pixel height of a terminal cell (see `--cell-width`). If only one axis is given, the other defaults to 8. |
+| `--format <FORMAT>` | Export format: `html` or `pdf`. Defaults to the `-o` file's extension, else `html`. |
+| `-o, --output <FILE>` | Where to write an export (default: next to the source file). |
 | `--debug` | Enable debug logging and visual overlay annotations. |
 
 ### 📂 Opening Folders and File Tree
@@ -181,6 +186,37 @@ Press `:` in Normal mode and type `:serve` or `:browser`. Rivas will start the b
 - **Editor with Live Preview**: Press `e` for a side-by-side editor whose preview updates as you type; save with `Ctrl/⌘+S`.
 - **Reading Aids**: An "On this page" outline, linkable headings, copy buttons on code blocks, and GitHub alerts (`> [!NOTE]`).
 - **Source & Copy**: View the Markdown source (`r`) or copy it (`c`). Press `?` for all shortcuts.
+
+### 📤 Exporting Markdown
+
+Turn a Markdown file into a rendered document you can share:
+
+```sh
+rivas export notes.md                 # → notes.html
+rivas export notes.md --format pdf    # → notes.pdf
+rivas export notes.md -o ~/Desktop/report.pdf
+```
+
+- **HTML** is a single self-contained file: styles are inlined and local
+  images embedded, so it can be mailed or attached as is. Math, Mermaid
+  diagrams and code highlighting render when it is opened (from the same CDN
+  builds the browser preview uses, so they need a network connection).
+  Links to other `.md` files point at their exported `.html` siblings.
+- **PDF** is that page printed by a headless Chromium-family browser (Chrome,
+  Chromium, Edge or Brave), always in the light theme. Set `RIVAS_BROWSER` to
+  a browser binary if yours isn't found.
+
+In the terminal use `:export`, `:export pdf`, or `Space f x`. In the browser,
+the **Export** menu (or `x`) downloads HTML or PDF, or opens a print view;
+without a headless browser installed, PDF falls back to the print dialog.
+
+### 🗂 Viewing Other Files
+
+Rivas opens any text file, not only Markdown. Source code, configs and plain
+text are shown syntax-highlighted (by extension, plus names like `Makefile`
+and `Dockerfile`) and can be edited in place just like Markdown. In the
+browser, the file list shows every file: text files open in a code view with
+line numbers, images are displayed, and binaries can be opened raw.
 
 ### Themes
 

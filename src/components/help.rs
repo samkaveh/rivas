@@ -49,6 +49,7 @@ const SECTIONS: &[Section] = &[
             ("[ ]", "shrink / grow images"),
             (":math", "toggle math mode"),
             (":serve", "open in the browser"),
+            (":export [pdf]", "save as HTML / PDF"),
         ],
     },
 ];

@@ -63,6 +63,14 @@ pub enum Block {
         children: Vec<Block>,
         span: (usize, usize),
     },
+    /// A run of consecutive lines from a non-Markdown (source or plain text)
+    /// file. `lines` is already syntax-highlighted against the *whole* file,
+    /// so multi-line strings and comments color correctly across chunks. The
+    /// span excludes the chunk's final newline.
+    Source {
+        lines: std::sync::Arc<Vec<Vec<(String, iocraft::prelude::Color)>>>,
+        span: (usize, usize),
+    },
 }
 
 /// A single item in a bullet or ordered list.
@@ -110,6 +118,7 @@ impl Block {
             Block::Image { span, .. } => *span,
             Block::Html { span, .. } => *span,
             Block::FootnoteDefinition { span, .. } => *span,
+            Block::Source { span, .. } => *span,
         }
     }
 }

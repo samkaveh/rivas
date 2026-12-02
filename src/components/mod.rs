@@ -40,6 +40,8 @@ pub mod quote_block;
 pub mod raw_buffer;
 /// Scroll viewport management and scroll-into-view behavior.
 pub mod scroll;
+/// Highlighted chunk of a source or plain-text file.
+pub mod source_block;
 /// Markdown table rendering with alignment support.
 pub mod table_block;
 /// Horizontal rule (`---`, `***`, `___`) rendering.
