@@ -132,6 +132,8 @@ body.sidebar-hidden .sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 }
 .linklike { background: none; border: 0; padding: 0; cursor: pointer; color: var(--fg-subtle); display: inline-flex; gap: 6px; align-items: center; }
 .linklike:hover { color: var(--fg); }
+a.linklike { text-decoration: none; }
+.linklike .icon { width: 14px; height: 14px; }
 
 /* ── Main column ────────────────────────────────────────────────────────── */
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; }
@@ -350,9 +352,104 @@ body.editing .page { padding-top: 32px; }
 .dir-card .meta { min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
 body[data-kind="dir"] :is(#edit-btn, #source-btn, [data-action="copy"]) { display: none; }
 body:not([data-format="markdown"]) :is(#source-btn, #export-menu) { display: none; }
+body[data-format="diff"] #source-btn { display: inline-flex; }
+body:is([data-format="image"], [data-format="binary"], [data-format="diff"]) #edit-btn,
+body[data-kind="dir"] #diff-btn { display: none; }
 body:is([data-format="image"], [data-format="binary"]) :is(#edit-btn, [data-action="copy"]) { display: none; }
 .dir-card .name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dir-card .path { font-size: 12px; color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── Diff view ──────────────────────────────────────────────────────────── */
+:root {
+  --diff-add-bg: #e6ffec; --diff-add-ln: #ccffd8; --diff-add-mark: #abf2bc;
+  --diff-del-bg: #ffebe9; --diff-del-ln: #ffd7d5; --diff-del-mark: #ff818266;
+  --diff-hunk-bg: #ddf4ff;
+}
+:root[data-theme="dark"] {
+  --diff-add-bg: rgba(158, 206, 106, 0.10); --diff-add-ln: rgba(158, 206, 106, 0.18); --diff-add-mark: rgba(158, 206, 106, 0.32);
+  --diff-del-bg: rgba(247, 118, 142, 0.10); --diff-del-ln: rgba(247, 118, 142, 0.18); --diff-del-mark: rgba(247, 118, 142, 0.34);
+  --diff-hunk-bg: rgba(122, 162, 247, 0.10);
+}
+.page:has(.diff-view) > article { max-width: 1440px; }
+body[data-format="diff"] .toc, body[data-format="changes"] .toc { display: none; }
+.diff-bar {
+  position: sticky; top: 8px; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: -12px 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-elev) 92%, transparent); backdrop-filter: blur(8px);
+}
+.diff-pick { display: inline-flex; align-items: center; gap: 0; min-width: 0; }
+.diff-tag { padding: 0 8px; height: 30px; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; border: 1px solid var(--border-strong); border-right: 0; border-radius: 7px 0 0 7px; }
+.diff-tag.old { color: var(--red); background: var(--diff-del-bg); }
+.diff-tag.new { color: var(--green); background: var(--diff-add-bg); }
+.diff-bar select {
+  height: 30px; max-width: 300px; padding: 0 8px; font: 13px var(--font-sans); color: var(--fg);
+  background: var(--bg); border: 1px solid var(--border-strong); border-radius: 7px;
+}
+.diff-pick select { border-radius: 0 7px 7px 0; }
+.diff-bar select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.diff-bar-gap { flex: 1; }
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 7px; overflow: hidden; }
+.seg label { position: relative; cursor: pointer; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg span { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; font-size: 13px; color: var(--fg-muted); }
+.seg label + label span { border-left: 1px solid var(--border-strong); }
+.seg input:checked + span { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.seg input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+.diff-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 0 0 12px; font-size: 13px; color: var(--fg-muted); }
+.diff-summary .diff-files { display: inline-flex; gap: 8px; align-items: center; min-width: 0; }
+.diff-summary .diff-files b { color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
+.diff-summary .arrow { color: var(--fg-subtle); }
+.diff-stat { display: inline-flex; gap: 8px; font-variant-numeric: tabular-nums; }
+.diff-stat .add { color: var(--green); font-weight: 600; }
+.diff-stat .del { color: var(--red); font-weight: 600; }
+.diff-summary a { margin-left: auto; }
+.diff-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 48px 16px; border: 1px dashed var(--border-strong); border-radius: var(--radius); color: var(--fg-muted); text-align: center; }
+.diff-empty svg.icon { width: 28px; height: 28px; color: var(--green); }
+.diff-empty.error svg.icon { color: var(--red); }
+.diff-empty p { margin: 0; }
+.diff-file { border: 1px solid var(--border); border-radius: var(--radius); overflow: auto; background: var(--bg); }
+.markdown-body table.diff-table { width: 100%; border-collapse: collapse; table-layout: fixed; font: 12.5px/1.6 var(--font-mono); font-size: 12.5px; }
+.diff-table col.ln { width: 4.5em; }
+.markdown-body .diff-table td { padding: 0 10px; border: 0; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; }
+.markdown-body .diff-table tbody tr:hover { background: none; }
+.markdown-body .diff-table td.ln { padding: 0 8px; text-align: right; color: var(--fg-subtle); user-select: none; white-space: nowrap; background: var(--bg-elev); }
+.diff-table .sign { display: inline-block; width: 1.4em; margin-left: -0.4em; color: var(--fg-subtle); user-select: none; }
+.diff-table tr.add td, .diff-table td.code.add { background: var(--diff-add-bg); }
+.diff-table tr.del td, .diff-table td.code.del { background: var(--diff-del-bg); }
+.markdown-body .diff-table tr.add td.ln, .markdown-body .diff-table td.ln.add { background: var(--diff-add-ln); }
+.markdown-body .diff-table tr.del td.ln, .markdown-body .diff-table td.ln.del { background: var(--diff-del-ln); }
+.diff-table tr.add .sign { color: var(--green); }
+.diff-table tr.del .sign { color: var(--red); }
+.diff-table mark { color: inherit; border-radius: 3px; padding: 0 1px; }
+.diff-table tr.add mark, .diff-table td.add mark { background: var(--diff-add-mark); }
+.diff-table tr.del mark, .diff-table td.del mark { background: var(--diff-del-mark); }
+.markdown-body .diff-table td.empty { background: var(--bg-sunken); }
+.diff-table.split td.code + td.ln { border-left: 1px solid var(--border); }
+.markdown-body .diff-table tr.hunk-head td { padding: 4px 12px; background: var(--diff-hunk-bg); color: var(--fg-muted); font-size: 12px; }
+.diff-hunk + .diff-hunk tr.hunk-head td { border-top: 1px solid var(--border); }
+.diff-table tr.hunk-head.current td { color: var(--accent); }
+@media (max-width: 900px) {
+  .diff-bar { position: static; }
+  .diff-bar select { max-width: 46vw; }
+  .diff-table col.ln { width: 3.2em; }
+}
+
+/* Changes list */
+.changes-group { margin-bottom: 28px; }
+.markdown-body .changes-group h2 { font-size: 1.05em; margin: 0 0 2px; border: 0; padding: 0; display: flex; align-items: center; gap: 8px; }
+.changes-group .count { font-size: 12px; font-weight: 600; color: var(--fg-muted); background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; padding: 0 7px; }
+.changes-group .hint { margin: 0 0 8px; font-size: 12.5px; color: var(--fg-subtle); }
+.markdown-body ul.changes-list { list-style: none; padding: 0; margin: 0; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.markdown-body .changes-list li { margin: 0; }
+.markdown-body .changes-list li + li { border-top: 1px solid var(--border); }
+.markdown-body .changes-list a { display: flex; align-items: center; gap: 10px; padding: 7px 12px; text-decoration: none; color: var(--fg); font: 13px var(--font-mono); }
+.markdown-body .changes-list a:hover { background: var(--bg-hover); }
+.badge { flex: none; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px; font: 700 11px var(--font-mono); background: var(--bg-elev); color: var(--fg-muted); border: 1px solid var(--border); }
+.badge.s-m { color: var(--yellow); }
+.badge.s-a, .badge.s-u { color: var(--green); }
+.badge.s-d { color: var(--red); }
+.badge.s-r, .badge.s-c { color: var(--purple); }
+.changes-list .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ── Overlays: backdrop, toast, shortcuts dialog ────────────────────────── */
 #backdrop { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); z-index: 30; opacity: 0; transition: opacity 0.2s; }

@@ -50,6 +50,8 @@ const SECTIONS: &[Section] = &[
             (":math", "toggle math mode"),
             (":serve", "open in the browser"),
             (":export [pdf]", "save as HTML / PDF"),
+            ("Space d", "diff: compare versions"),
+            (":diff A B", "e.g. HEAD~2, index"),
         ],
     },
 ];

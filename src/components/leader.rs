@@ -42,6 +42,28 @@ pub enum LeaderAction {
     ShrinkGraphics,
     /// Show the full keyboard reference.
     Keymaps,
+    /// Open the diff view on a preset comparison.
+    Diff(DiffPreset),
+}
+
+/// The comparisons the `Space d` menu opens directly. Any other pair is one
+/// key away inside the diff view (`a` / `b` pick each side).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffPreset {
+    /// Last commit → editor (or saved file → editor outside git).
+    Default,
+    /// Saved file → editor: the unsaved edits.
+    Unsaved,
+    /// Index → working tree (`git diff`).
+    Unstaged,
+    /// HEAD → index (`git diff --staged`).
+    Staged,
+    /// HEAD → working tree (`git diff HEAD`).
+    SinceCommit,
+    /// Choose the old side from revisions and files.
+    PickFrom,
+    /// Choose the old side among other files.
+    OtherFile,
 }
 
 /// One entry in a leader menu level.
@@ -78,6 +100,16 @@ const EXPORT: &[LeaderEntry] = &[
     LeaderEntry { key: 'p', label: "PDF", kind: Action(A::ExportPdf) },
 ];
 
+const DIFF: &[LeaderEntry] = &[
+    LeaderEntry { key: 'd', label: "HEAD → editor", kind: Action(A::Diff(DiffPreset::Default)) },
+    LeaderEntry { key: 'u', label: "Unsaved edits", kind: Action(A::Diff(DiffPreset::Unsaved)) },
+    LeaderEntry { key: 'w', label: "Not staged", kind: Action(A::Diff(DiffPreset::Unstaged)) },
+    LeaderEntry { key: 's', label: "Staged", kind: Action(A::Diff(DiffPreset::Staged)) },
+    LeaderEntry { key: 'h', label: "HEAD → working tree", kind: Action(A::Diff(DiffPreset::SinceCommit)) },
+    LeaderEntry { key: 'r', label: "Revision / branch…", kind: Action(A::Diff(DiffPreset::PickFrom)) },
+    LeaderEntry { key: 'f', label: "Another file…", kind: Action(A::Diff(DiffPreset::OtherFile)) },
+];
+
 const UI: &[LeaderEntry] = &[
     LeaderEntry { key: 't', label: "Next theme", kind: Action(A::NextTheme) },
     LeaderEntry { key: 'm', label: "Toggle math mode", kind: Action(A::ToggleMath) },
@@ -98,6 +130,7 @@ pub const ROOT: &[LeaderEntry] = &[
     LeaderEntry { key: '/', label: "Search document", kind: Action(A::Search) },
     LeaderEntry { key: 'w', label: "Save", kind: Action(A::Save) },
     LeaderEntry { key: 'f', label: "file", kind: Group(FILE) },
+    LeaderEntry { key: 'd', label: "diff", kind: Group(DIFF) },
     LeaderEntry { key: 'u', label: "ui", kind: Group(UI) },
     LeaderEntry { key: 'q', label: "quit", kind: Group(QUIT) },
     LeaderEntry { key: '?', label: "All keymaps", kind: Action(A::Keymaps) },
@@ -256,6 +289,7 @@ mod tests {
         assert_eq!(step(&['f'], 'f'), Step::Run(LeaderAction::FindFile));
         assert_eq!(step(&['u'], 't'), Step::Run(LeaderAction::NextTheme));
         assert_eq!(step(&['q'], '!'), Step::Run(LeaderAction::ForceQuit));
+        assert_eq!(step(&['d'], 's'), Step::Run(LeaderAction::Diff(DiffPreset::Staged)));
         assert_eq!(step(&['q'], 'x'), Step::Unbound);
         assert!(level(&['e']).is_none());
     }
@@ -275,8 +309,8 @@ mod tests {
 
     #[test]
     fn height_accounts_for_columns() {
-        // 8 entries: 2 columns at 60 wide → 4 rows + title + border.
-        assert_eq!(menu_height(&[], 60), 1 + 4 + 2);
-        assert_eq!(menu_height(&[], 200), 1 + 2 + 2);
+        // 9 entries: 2 columns at 60 wide → 5 rows + title + border.
+        assert_eq!(menu_height(&[], 60), 1 + 5 + 2);
+        assert_eq!(menu_height(&[], 200), 1 + 3 + 2);
     }
 }

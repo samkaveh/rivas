@@ -2,6 +2,8 @@
 pub mod blocks_renderer;
 /// Syntax-highlighted fenced code block rendering.
 pub mod code_block;
+/// Comparing the open file between any two versions (TUI diff view).
+pub mod diff_view;
 /// Top-level editor view combining cursor info and the block renderer.
 pub mod document;
 /// Vim-style modal editor with Normal, Insert, Visual, Command, and Search modes.

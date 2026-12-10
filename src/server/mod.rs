@@ -1,3 +1,4 @@
+pub mod diff_page;
 pub mod html;
 pub mod renderer;
 
@@ -499,6 +500,21 @@ fn handle_connection(
         return Ok(());
     }
 
+    // GET /diff/<rel>?a=<side>&b=<side>[&view=split][&ctx=N|all] — the file
+    // compared between any two sides (working tree, index, revisions, files).
+    if let Some(rel) = decoded_path.strip_prefix("/diff/") {
+        let Some(file_path) = diff_page::target(root_dir, rel) else {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden");
+            return Ok(());
+        };
+        return serve_diff_page(&mut stream, root_dir, &file_path, rel, query);
+    }
+
+    // GET /changes — files git reports as changed, linking to their diffs.
+    if decoded_path == "/changes" {
+        return serve_changes_page(&mut stream, root_dir);
+    }
+
     // GET /export/<rel>?format=html|pdf[&print=1] — the Markdown file as a
     // standalone rendered document (a download, or with `print=1` a page
     // that opens the print dialog).
@@ -672,6 +688,44 @@ fn serve_file_page(
         &source,
         false,
         format,
+    );
+    write_response(stream, "200 OK", "Content-Type: text/html; charset=utf-8\r\n", page_html.as_bytes())
+}
+
+fn serve_diff_page(stream: &mut TcpStream, root_dir: &Path, file_path: &Path, rel: &str, query: &str) -> Result<()> {
+    let page = diff_page::render(root_dir, file_path, rel, query);
+    let sidebar_html = build_tree(root_dir, root_dir)
+        .as_ref()
+        .map(|t| render_sidebar_html(t, rel, true))
+        .unwrap_or_default();
+    let page_html = html::build_page_html(
+        &page.title,
+        &workspace_name(root_dir),
+        rel,
+        &sidebar_html,
+        &page.content_html,
+        &page.patch,
+        false,
+        "diff",
+    );
+    write_response(stream, "200 OK", "Content-Type: text/html; charset=utf-8\r\n", page_html.as_bytes())
+}
+
+fn serve_changes_page(stream: &mut TcpStream, root_dir: &Path) -> Result<()> {
+    let content_html = diff_page::render_changes(root_dir);
+    let sidebar_html = build_tree(root_dir, root_dir)
+        .as_ref()
+        .map(|t| render_sidebar_html(t, "", true))
+        .unwrap_or_default();
+    let page_html = html::build_page_html(
+        "Changes",
+        &workspace_name(root_dir),
+        "",
+        &sidebar_html,
+        &content_html,
+        "",
+        true,
+        "changes",
     );
     write_response(stream, "200 OK", "Content-Type: text/html; charset=utf-8\r\n", page_html.as_bytes())
 }

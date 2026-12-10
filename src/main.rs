@@ -9,6 +9,7 @@ use std::path::PathBuf;
 mod assets;
 mod components;
 mod debug;
+mod diff;
 mod document;
 mod export;
 mod filetype;

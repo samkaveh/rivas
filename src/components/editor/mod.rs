@@ -67,6 +67,9 @@ pub struct EditorState {
     pub needs_rerender: bool,
     /// Set by `:help`; the document opens the help overlay and clears it.
     pub help_requested: bool,
+    /// Set by `:diff [a] [b]`: the sides to compare (old, new), as typed.
+    /// The document opens the diff view and clears it.
+    pub diff_requested: Option<(Option<String>, Option<String>)>,
 }
 
 impl EditorState {
@@ -97,6 +100,7 @@ impl EditorState {
             view_width: 80,
             needs_rerender: false,
             help_requested: false,
+            diff_requested: None,
         }
     }
 
@@ -488,6 +492,18 @@ impl EditorState {
         if let Ok(n) = cmd.parse::<usize>() {
             self.row = (n.saturating_sub(1)).min(self.buf.line_count() - 1);
             self.col = self.buf.first_non_blank(self.row);
+            return false;
+        }
+        // `:diff`, `:diff OLD`, `:diff OLD NEW` (also `:Gdiff`-style `:diffthis`).
+        let mut words = cmd.split_whitespace();
+        if matches!(words.next(), Some("diff" | "difft" | "diffthis" | "Gdiff" | "Gvdiffsplit")) {
+            let a = words.next().map(str::to_string);
+            let b = words.next().map(str::to_string);
+            if words.next().is_some() {
+                self.message = "E: Usage: :diff [old] [new]".into();
+            } else {
+                self.diff_requested = Some((a, b));
+            }
             return false;
         }
         match cmd.trim() {

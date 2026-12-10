@@ -27,6 +27,7 @@ protocol.
 - Vim-style keyboard navigation in the rendered viewer.
 - Any text file, not just Markdown: source code, configs and plain text open syntax-highlighted (and editable) in the terminal and the browser; the browser also shows images.
 - Export Markdown as a self-contained HTML page or a PDF (`rivas export notes.md`, `:export pdf`, or the browser's Export menu).
+- Diffs between any two versions of a file, in the terminal and the browser: unsaved edits, working tree, staged, any commit/branch/tag, or another file (see [Comparing versions](#-comparing-versions-diff)).
 
 ![demo of rivas features](./rivas_demo_short.gif)
 
@@ -102,6 +103,7 @@ group; `Backspace` goes back a level and `Esc` closes the menu.
 | `Space /` | Search the document |
 | `Space w` | Save |
 | `Space f …` | File: `f` find, `e` explorer, `w` save, `b` open in browser, `x h` / `x p` export HTML / PDF |
+| `Space d …` | Diff: `d` HEAD → editor, `u` unsaved edits, `w` not staged, `s` staged, `h` HEAD → working tree, `r` a revision…, `f` another file… |
 | `Space u …` | UI: `t` next theme, `m` math mode, `+` / `-` graphics size |
 | `Space q …` | Quit: `q` quit, `w` save and quit, `!` quit without saving |
 | `Space ?` | Full keyboard reference (also `F1` or `:help`) |
@@ -186,6 +188,47 @@ Press `:` in Normal mode and type `:serve` or `:browser`. Rivas will start the b
 - **Editor with Live Preview**: Press `e` for a side-by-side editor whose preview updates as you type; save with `Ctrl/⌘+S`.
 - **Reading Aids**: An "On this page" outline, linkable headings, copy buttons on code blocks, and GitHub alerts (`> [!NOTE]`).
 - **Source & Copy**: View the Markdown source (`r`) or copy it (`c`). Press `?` for all shortcuts.
+- **Diff & Changes**: Compare the file's versions (`d`, or the Diff button) and list every file git reports as changed (`g`, or *Changes* under the file list).
+
+### 🔀 Comparing versions (diff)
+
+Any version of a file can be compared with any other, in either direction.
+A side is one of:
+
+| Side | Meaning |
+|---|---|
+| `buffer` | The text in the editor, including unsaved edits (terminal only) |
+| `worktree` | The file as saved on disk |
+| `index` | The staged copy (git index) |
+| `HEAD`, `HEAD~3`, `main`, `v1.2`, `a1b2c3d`, `stash@{0}` | The file at any git revision |
+| `main:docs/old.md` | Another path at a revision (relative to the file's folder) |
+| `file:other.md` (or just `other.md`) | Another file on disk |
+
+**In the terminal**, press `Space d` for the common comparisons or type
+`:diff` (HEAD → editor), `:diff HEAD~3` (HEAD~3 → editor) or
+`:diff main index`. The diff replaces the document until you close it:
+
+| Key | Action |
+|---|---|
+| `j` `k`, `Ctrl-d` `Ctrl-u`, `g` `G` | Move |
+| `]` `[` (or `n` `N`) | Next / previous change |
+| `a` / `b` | Pick the old / new side from commits, branches, tags, the stash and other files — or type any revision or path |
+| `s` | Swap sides |
+| `v` | Unified ⇄ side by side |
+| `c` | Context: 3 lines → 10 → whole file |
+| `h` `l` | Scroll long lines sideways |
+| `Enter` | Close and jump to that line in the editor |
+| `q` / `Esc` | Close |
+
+**In the browser**, press `d` (or the *Diff* button) on any text file. Pick
+*From* and *To* in the bar — this file's versions, commits that touched it,
+branches, tags, other files, or *Revision…* / *Another file…* to type one —
+then choose *Unified* or *Split* and how much context to show. `s` swaps,
+`v` switches layout, `]` / `[` jump between changes, and `r` / `c` show or
+copy the unified patch. Each comparison has its own URL
+(`/diff/notes.md?a=HEAD~2&b=worktree&view=split`). `g` opens **Changes**:
+every changed file, grouped as staged, not staged and untracked, each linking
+to its diff.
 
 ### 📤 Exporting Markdown
 

@@ -301,6 +301,7 @@
       body.dataset.kind = doc.body.dataset.kind || '';
       body.dataset.format = doc.body.dataset.format || '';
       exportMenu.toggle(false);
+      syncChrome();
       document.title = doc.title;
       if (push) history.pushState(null, '', url);
       markActive();
@@ -412,6 +413,103 @@
     }
   }
 
+  // ── Diff (compare any two versions of a file) ──────────────────────────
+  const encPath = (p) => (p || '').split('/').map(encodeURIComponent).join('/');
+  function syncChrome() {
+    $('#diff-btn')?.setAttribute('aria-pressed', String(body.dataset.format === 'diff'));
+  }
+  function toggleDiff() {
+    const rel = body.dataset.rel || '';
+    if (body.dataset.format === 'diff') { navigate('/view/' + encPath(rel)); return; }
+    if (body.dataset.kind !== 'file' || !['markdown', 'code'].includes(body.dataset.format)) {
+      toast('Open a text file to compare its versions');
+      return;
+    }
+    const view = store.get('rivas-diff-view');
+    navigate('/diff/' + encPath(rel) + (view === 'split' ? '?view=split' : ''));
+  }
+  const diffForm = () => $('#diff-form');
+  function diffGo({ keepScroll = false } = {}) {
+    const form = diffForm();
+    if (!form) return;
+    const params = new URLSearchParams(new FormData(form));
+    if (params.get('ctx') === '3') params.delete('ctx');
+    if (params.get('view') === 'unified') params.delete('view');
+    navigate('/diff/' + encPath(body.dataset.rel) + '?' + params.toString(), { keepScroll });
+  }
+  // "Another file…" / "Revision…" ask for a value, then select it.
+  function askSide(select) {
+    const prev = select.dataset.prev ?? '';
+    let spec = null;
+    if (select.value === '__file') {
+      const p = prompt('Compare with which file? Path from the workspace root:', '');
+      if (p && p.trim()) spec = 'file:' + p.trim().replace(/^\/+/, '');
+    } else if (select.value === '__rev') {
+      const r = prompt('Compare with which revision? A commit, branch, tag, HEAD~3, or rev:path for another file at that revision:', 'HEAD~1');
+      if (r && r.trim()) spec = r.trim();
+    } else {
+      return true;
+    }
+    if (!spec) { select.value = prev; return false; }
+    let opt = Array.from(select.options).find((o) => o.value === spec);
+    if (!opt) {
+      opt = new Option(spec.replace(/^file:/, ''), spec);
+      select.prepend(opt);
+    }
+    select.value = spec;
+    return true;
+  }
+  function swapSides() {
+    const a = $('select[name="a"]', diffForm()), b = $('select[name="b"]', diffForm());
+    if (!a || !b) return;
+    const va = a.value, vb = b.value;
+    const la = a.selectedOptions[0]?.text || va, lb = b.selectedOptions[0]?.text || vb;
+    const ensure = (sel, v, label) => {
+      if (!Array.from(sel.options).some((o) => o.value === v)) sel.prepend(new Option(label, v));
+      sel.value = v;
+    };
+    ensure(a, vb, lb);
+    ensure(b, va, la);
+    diffGo({ keepScroll: true });
+  }
+  function toggleDiffLayout() {
+    const form = diffForm();
+    if (!form) return;
+    const next = form.elements.view.value === 'split' ? 'unified' : 'split';
+    form.elements.view.value = next;
+    store.set('rivas-diff-view', next);
+    diffGo({ keepScroll: true });
+  }
+  function jumpHunk(dir) {
+    const heads = $$('.diff-table tr.hunk-head');
+    if (!heads.length) return;
+    const scroller = $('#scroller');
+    const bar = $('.diff-bar');
+    const line = scroller.getBoundingClientRect().top + (bar ? bar.offsetHeight + 16 : 16);
+    const tops = heads.map((h) => h.getBoundingClientRect().top - line);
+    let idx = -1;
+    if (dir > 0) idx = tops.findIndex((t) => t > 2);
+    else tops.forEach((t, i) => { if (t < -2) idx = i; });
+    if (idx < 0) { toast(dir > 0 ? 'Last change' : 'First change'); return; }
+    scroller.scrollTo({ top: scroller.scrollTop + tops[idx], behavior: 'smooth' });
+    heads.forEach((h, i) => h.classList.toggle('current', i === idx));
+  }
+  document.addEventListener('change', (e) => {
+    const form = diffForm();
+    if (!form || !form.contains(e.target)) return;
+    if (e.target.matches('[data-diff-side]') && !askSide(e.target)) return;
+    if (e.target.name === 'view') store.set('rivas-diff-view', e.target.value);
+    diffGo({ keepScroll: e.target.name === 'view' || e.target.name === 'ctx' });
+  });
+  document.addEventListener('focusin', (e) => {
+    if (e.target.matches?.('[data-diff-side]')) e.target.dataset.prev = e.target.value;
+  });
+  document.addEventListener('submit', (e) => {
+    if (e.target.id !== 'diff-form') return;
+    e.preventDefault();
+    diffGo();
+  });
+
   // ── Editor with live preview ────────────────────────────────────────────
   const editor = {
     active: false,
@@ -517,13 +615,15 @@
       else if (a === 'export-html') { exportMenu.toggle(false); exportHtml(); }
       else if (a === 'export-pdf') { exportMenu.toggle(false); exportPdf(); }
       else if (a === 'export-print') { exportMenu.toggle(false); exportPrint(); }
+      else if (a === 'diff') toggleDiff();
+      else if (a === 'diff-swap') swapSides();
       return;
     }
     if (!e.target.closest('#export-menu')) exportMenu.toggle(false);
     const link = e.target.closest('a[href]');
     if (!link || e.metaKey || e.ctrlKey || e.shiftKey || link.target === '_blank') return;
     const href = link.getAttribute('href');
-    if (href.startsWith('/view/') || href === '/') {
+    if (href.startsWith('/view/') || href.startsWith('/diff/') || href === '/changes' || href === '/') {
       e.preventDefault();
       navigate(href);
     }
@@ -578,6 +678,12 @@
       case 't': toggleTheme(); break;
       case 'c': copyMarkdown(); break;
       case 'x': if (canExport()) exportMenu.toggle(); break;
+      case 'd': e.preventDefault(); toggleDiff(); break;
+      case 'g': e.preventDefault(); navigate('/changes'); break;
+      case 's': if (diffForm()) { e.preventDefault(); swapSides(); } break;
+      case 'v': if (diffForm()) { e.preventDefault(); toggleDiffLayout(); } break;
+      case ']': if (diffForm()) { e.preventDefault(); jumpHunk(1); } break;
+      case '[': if (diffForm()) { e.preventDefault(); jumpHunk(-1); } break;
       case '?': $('#shortcuts').showModal(); break;
     }
   });
@@ -587,6 +693,7 @@
 
   // ── Boot ────────────────────────────────────────────────────────────────
   setTheme(currentTheme(), false);
+  syncChrome();
   markActive();
   enhance();
   connectLive();
