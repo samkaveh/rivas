@@ -325,7 +325,7 @@
   function markActive() {
     const path = decodeURIComponent(location.pathname);
     $$('.tree-file').forEach((a) => {
-      const on = decodeURIComponent(a.getAttribute('href')) === path;
+      const on = decodeURIComponent(a.getAttribute('href')) === path.replace(/^\/diff\//, '/view/');
       a.classList.toggle('active', on);
       if (on) {
         a.setAttribute('aria-current', 'page');
@@ -429,6 +429,18 @@
     navigate('/diff/' + encPath(rel) + (view === 'split' ? '?view=split' : ''));
   }
   const diffForm = () => $('#diff-form');
+  // Picking another file while comparing shows that file's diff. Sides that
+  // name a specific file don't carry over.
+  function keepDiff(href) {
+    if (body.dataset.format !== 'diff' || !href.startsWith('/view/')) return href;
+    const params = new URLSearchParams(location.search);
+    if (['a', 'b'].some((k) => (params.get(k) || '').includes(':'))) {
+      params.delete('a');
+      params.delete('b');
+    }
+    const query = params.toString();
+    return '/diff/' + href.slice('/view/'.length) + (query ? '?' + query : '');
+  }
   function diffGo({ keepScroll = false } = {}) {
     const form = diffForm();
     if (!form) return;
@@ -625,7 +637,7 @@
     const href = link.getAttribute('href');
     if (href.startsWith('/view/') || href.startsWith('/diff/') || href === '/changes' || href === '/') {
       e.preventDefault();
-      navigate(href);
+      navigate(link.matches('.tree-file') ? keepDiff(href) : href);
     }
   });
   $('#backdrop').addEventListener('click', () => toggleSidebar(false));
@@ -636,7 +648,7 @@
   filter.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       const first = $$('.tree .tree-file').find((a) => !a.hidden);
-      if (first) { filter.blur(); navigate(first.getAttribute('href')); }
+      if (first) { filter.blur(); navigate(keepDiff(first.getAttribute('href'))); }
     } else if (e.key === 'Escape') {
       filter.value = '';
       applyFilter('');

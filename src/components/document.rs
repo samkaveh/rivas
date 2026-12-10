@@ -221,6 +221,19 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     let diff = hooks.use_ref(|| None::<DiffState>);
     // Where the document was scrolled when the diff view replaced it.
     let diff_return_scroll = hooks.use_ref(|| None::<i32>);
+    // Opening another file while comparing keeps the diff view, on that file.
+    let retargeted = diff
+        .read()
+        .as_ref()
+        .filter(|d| d.file() != props.file_path && props.file_path.is_file())
+        .map(|d| d.retarget(&props.file_path, Some(props.content.clone())));
+    if let Some(next) = retargeted {
+        let mut diff = diff.clone();
+        *diff.write() = Some(next);
+        // The remembered scroll offset belonged to the previous file.
+        let mut back = diff_return_scroll.clone();
+        back.set(None);
+    }
     if diff.read().is_some() {
         // The document's scroll view unmounts while the diff is shown: drop
         // the handle's link to it (its state dies with it), remembering the
@@ -386,12 +399,34 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             }
 
             // ── Diff view ──────────────────────────────────────────────────
-            // While open it owns the keyboard (the leader menu still works).
-            if diff.read().is_some() && leader.read().is_none() && !(code == KeyCode::Char(' ') && diff.read().as_ref().is_some_and(|d| d.picker.is_none())) {
+            // While open it owns the keyboard, except for the leader menu and
+            // the explorer, so other files can be picked without leaving it.
+            let picking = diff.read().as_ref().is_some_and(|d| d.picker.is_some());
+            let for_app = !picking
+                && ((show_tree.get() && tree_focus.get())
+                    || matches!(code, KeyCode::Char(' ') | KeyCode::Char('\\'))
+                    || (show_tree.get()
+                        && (code == KeyCode::Tab || (ctrl && code == KeyCode::Char('h')))));
+            if diff.read().is_some() && leader.read().is_none() && !for_app {
                 let pane_h = vh.unwrap_or(24).saturating_sub(1);
                 let outcome = diff.write().as_mut().map(|d| d.handle_key(code, ctrl, pane_h));
                 match outcome {
                     Some(DiffOutcome::Close) => *diff.write() = None,
+                    Some(DiffOutcome::File(forward)) => {
+                        let dir = tree_base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+                        match crate::diff::adjacent_change(&dir, &diff_file, forward) {
+                            Ok(path) => {
+                                if let Some(handler) = &on_open_file {
+                                    handler(path);
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(d) = diff.write().as_mut() {
+                                    d.notice = Some(e);
+                                }
+                            }
+                        }
+                    }
                     Some(DiffOutcome::Jump(line)) => {
                         *diff.write() = None;
                         // The cursor decides where the document scrolls.

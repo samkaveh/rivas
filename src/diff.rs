@@ -814,9 +814,54 @@ pub fn changes(dir: &Path) -> Result<Vec<Change>, String> {
     Ok(list)
 }
 
+/// The changed file after (or before) `current` among those under `dir`,
+/// wrapping around. Deleted files are skipped: there is nothing to open.
+pub fn adjacent_change(dir: &Path, current: &Path, forward: bool) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let current = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    let files: Vec<PathBuf> = changes(&root)?
+        .into_iter()
+        .map(|c| root.join(c.rel))
+        .filter(|p| p.is_file())
+        .collect();
+    // `changes` is sorted by path, so an unchanged `current` still has a
+    // well-defined neighbour on each side.
+    let rel = |p: &Path| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let here = rel(&current);
+    let found = if forward {
+        files.iter().find(|p| rel(p) > here).or_else(|| files.first())
+    } else {
+        files.iter().rev().find(|p| rel(p) < here).or_else(|| files.last())
+    };
+    found
+        .filter(|p| **p != current)
+        .cloned()
+        .ok_or_else(|| "No other changed files".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_through_changed_files_and_wraps() {
+        let dir = std::env::temp_dir().join(format!("rivas_adjacent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(git(&dir, &["init", "-q"]).unwrap().status.success());
+        for name in ["a.md", "b.md", "c.md"] {
+            std::fs::write(dir.join(name), "x\n").unwrap();
+        }
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let next = |from: &str, forward| adjacent_change(&dir, &dir.join(from), forward).unwrap();
+        assert_eq!(next("a.md", true), root.join("b.md"));
+        assert_eq!(next("c.md", true), root.join("a.md"));
+        assert_eq!(next("a.md", false), root.join("c.md"));
+        std::fs::remove_file(dir.join("b.md")).unwrap();
+        std::fs::remove_file(dir.join("c.md")).unwrap();
+        assert!(adjacent_change(&dir, &dir.join("a.md"), true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_and_spells_sides() {

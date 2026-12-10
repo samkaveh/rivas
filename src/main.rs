@@ -69,7 +69,7 @@ struct Cli {
     debug_annotations: bool,
     /// Math rendering mode. `unicode` (default) shows formulas as Unicode
     /// glyphs that work in any terminal. `image` rasterizes them via the Kitty
-    /// graphics protocol for pixel-perfect layout (needs Kitty/WezTerm/Ghostty).
+    /// graphics protocol for pixel-perfect layout (needs Kitty/WezTerm/Ghostty/Rex).
     #[arg(long, value_enum, default_value_t = crate::assets::math::MathMode::Image)]
     math: crate::assets::math::MathMode,
     /// Force Kitty graphics protocol even if the terminal is not recognized.
@@ -193,7 +193,11 @@ fn main() -> Result<()> {
                 (text, file, canon, true)
             } else if path.exists() {
                 let text = fs::read_to_string(path)?;
-                let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                // A bare file name has an empty parent: that's the current folder.
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
                 let canon_dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
                 (text, Some(path.clone()), canon_dir, false)
             } else {
@@ -204,7 +208,11 @@ fn main() -> Result<()> {
                     }
                 }
                 fs::File::create(path)?;
-                let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                // A bare file name has an empty parent: that's the current folder.
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
                 let canon_dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
                 (String::new(), Some(path.clone()), canon_dir, false)
             }

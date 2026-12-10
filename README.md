@@ -39,6 +39,7 @@ rendering. Supported terminals:
 - Kitty
 - WezTerm
 - Ghostty
+- Rex
 
 On other terminals, Rivas runs with text fallbacks: images show their alt
 text (`▣ alt`), Mermaid diagrams show their source as a code block, and math
@@ -214,6 +215,8 @@ A side is one of:
 | `]` `[` (or `n` `N`) | Next / previous change |
 | `a` / `b` | Pick the old / new side from commits, branches, tags, the stash and other files — or type any revision or path |
 | `s` | Swap sides |
+| `J` / `K` | Next / previous changed file |
+| `Space e` or `\` | Explorer: open another file and see its diff |
 | `v` | Unified ⇄ side by side |
 | `c` | Context: 3 lines → 10 → whole file |
 | `h` `l` | Scroll long lines sideways |
@@ -223,7 +226,8 @@ A side is one of:
 **In the browser**, press `d` (or the *Diff* button) on any text file. Pick
 *From* and *To* in the bar — this file's versions, commits that touched it,
 branches, tags, other files, or *Revision…* / *Another file…* to type one —
-then choose *Unified* or *Split* and how much context to show. `s` swaps,
+then choose *Unified* or *Split* and how much context to show. Picking
+another file in the sidebar shows its diff. `s` swaps,
 `v` switches layout, `]` / `[` jump between changes, and `r` / `c` show or
 copy the unified patch. Each comparison has its own URL
 (`/diff/notes.md?a=HEAD~2&b=worktree&view=split`). `g` opens **Changes**:
@@ -291,7 +295,7 @@ Unicode glyphs. This works in any terminal and is fast.
 
 **Image mode** (`--math image`) rasterizes formulas via the Kitty graphics
 protocol for pixel-perfect rendering. Requires a Kitty-compatible terminal
-(Kitty, WezTerm, or Ghostty). If the terminal is not recognized, Rivas
+(Kitty, WezTerm, Ghostty, or Rex). If the terminal is not recognized, Rivas
 automatically falls back to Unicode mode with a warning.
 
 You can also switch math modes at runtime by pressing `:` in Normal mode and

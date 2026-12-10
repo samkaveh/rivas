@@ -65,6 +65,8 @@ pub enum Outcome {
     Stay,
     /// Close the view.
     Close,
+    /// Open the next (`true`) or previous changed file.
+    File(bool),
     /// Close the view and put the editor cursor on this 0-based line.
     Jump(usize),
 }
@@ -108,6 +110,28 @@ impl DiffState {
         };
         s.recompute(a, b);
         s
+    }
+
+    /// The file being compared.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// The same view on another file: layout, context and the kind of
+    /// comparison carry over. A side naming a specific file does not, so
+    /// those comparisons fall back to the default.
+    pub fn retarget(&self, file: &Path, buffer: Option<String>) -> Self {
+        let generic = |s: &Side| !matches!(s, Side::File(_) | Side::Rev { path: Some(_), .. });
+        let (a, b) = if generic(&self.cmp.a) && generic(&self.cmp.b) {
+            (self.cmp.a.clone(), self.cmp.b.clone())
+        } else {
+            diff::default_sides(file, buffer.is_some())
+        };
+        let mut next = DiffState::new(file, buffer, a.clone(), b.clone());
+        next.split = self.split;
+        next.context = self.context;
+        next.recompute(a, b);
+        next
     }
 
     /// The comparison a fresh view starts with (see [`diff::default_sides`]).
@@ -254,6 +278,8 @@ impl DiffState {
         let page = Self::body_height(height) as isize;
         match code {
             KeyCode::Esc | KeyCode::Char('q') if !ctrl => return Outcome::Close,
+            KeyCode::Char('J') if !ctrl => return Outcome::File(true),
+            KeyCode::Char('K') if !ctrl => return Outcome::File(false),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => self.move_cursor(1, height),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => self.move_cursor(-1, height),
             KeyCode::Char('d') if ctrl => self.move_cursor(page / 2, height),
@@ -772,6 +798,7 @@ pub fn view(state: &DiffState, width: u32, height: u32) -> AnyElement<'static> {
 
     // ── Key hints ──────────────────────────────────────────────────────────
     let hints: &[(&str, &str)] = &[
+        ("J/K", "file"),
         ("a", "from"),
         ("b", "to"),
         ("s", "swap"),
