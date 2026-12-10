@@ -1,7 +1,6 @@
 use crate::components::blocks_renderer::BlocksRenderer;
-use crate::components::highlight::{MARKDOWN, UseHighlight};
 use crate::components::inline_renderer::render_inlines;
-use crate::components::raw_buffer::{RawBuffer, RawState};
+use crate::components::reveal::{Reveal, item_parts};
 use crate::components::scroll::Viewport;
 use crate::document::model::{Block, ListItem};
 use crate::theme;
@@ -22,8 +21,9 @@ pub struct ListBlockProps {
     pub file_path: PathBuf,
     /// Optional viewport dimensions for responsive rendering.
     pub viewport: Option<Viewport>,
-    /// Optional raw buffer + cursor for the Normal-mode source view.
-    pub raw: Option<RawState>,
+    /// Cursor / selection when it touches this list: the items it lands on
+    /// show their source.
+    pub reveal: Option<Reveal>,
     /// Nesting depth (0 = top-level list); picks the bullet glyph.
     pub depth: u32,
 }
@@ -43,21 +43,11 @@ fn bullet(depth: u32) -> &'static str {
 /// column that never shrinks, so wrapped item text always hangs under its
 /// first word. Ordered numbers are right-aligned to the widest number, nested
 /// lists step through bullet shapes, and completed tasks are dimmed.
+///
+/// While editing, only the item under the cursor turns into Markdown source;
+/// its nested list stays rendered unless the cursor moves into it.
 #[component]
-pub fn ListBlock(props: &ListBlockProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let source = props.raw.as_ref().map(|r| r.text.as_str()).unwrap_or("");
-    let highlighted = hooks.use_cached_highlight(source, MARKDOWN, theme::fg());
-
-    if let Some(mut raw) = props.raw.clone() {
-        raw.highlight = Some(highlighted);
-        return element! {
-            View(background_color: theme::dark_bg()) {
-                RawBuffer(raw: raw, color: theme::fg())
-            }
-        }
-        .into_any();
-    }
-
+pub fn ListBlock(props: &ListBlockProps) -> impl Into<AnyElement<'static>> {
     let start = props.start.unwrap_or(1);
     let has_tasks = props.items.iter().any(|i| i.checked.is_some());
     // Marker column: widest marker + one space of separation.
@@ -83,13 +73,56 @@ pub fn ListBlock(props: &ListBlockProps, mut hooks: Hooks) -> impl Into<AnyEleme
                     None => (bullet(props.depth).to_string(), theme::blue()),
                 };
                 let text_color = if item.checked == Some(true) { theme::muted() } else { theme::fg() };
+                // Where this item's source ends: at the next item, or where
+                // the list itself ends.
+                let next = props.items.get(n + 1).map(|next| next.span.0);
+                let parts = props.reveal.as_ref().map(|r| item_parts(r, item, n == 0, next));
+                let own_blocks = parts.as_ref().map_or(item.content.len(), |p| p.nested_from);
+                let (head, nested) = item.content.split_at(own_blocks);
+                let source = props
+                    .reveal
+                    .as_ref()
+                    .zip(parts.as_ref())
+                    .and_then(|(r, p)| r.source(p.own.0, p.own.1));
+                let nested_reveals: Option<Vec<Reveal>> =
+                    parts.map(|p| p.nested.into_iter().map(|r| r.indented(marker_w)).collect());
+                let nested = render_item_blocks(
+                    nested,
+                    text_color,
+                    props.depth,
+                    &props.file_path,
+                    &props.viewport,
+                    nested_reveals.as_ref(),
+                );
+
+                if let Some(source) = source {
+                    return element! {
+                        View(flex_direction: FlexDirection::Column) {
+                            #(Some(source))
+                            View(flex_direction: FlexDirection::Column, padding_left: marker_w) {
+                                #(nested)
+                            }
+                        }
+                    }
+                    .into_any();
+                }
+
+                let head = render_item_blocks(
+                    head,
+                    text_color,
+                    props.depth,
+                    &props.file_path,
+                    &props.viewport,
+                    None,
+                );
                 element! {
                     View(flex_direction: FlexDirection::Row) {
                         View(width: marker_w, flex_shrink: 0.0) {
                             Text(content: marker, color: marker_color)
                         }
                         View(flex_grow: 1.0, flex_shrink: 1.0, flex_direction: FlexDirection::Column) {
-                            #(render_item_blocks(&item.content, text_color, props.depth, &props.file_path, &props.viewport))
+                            #(head)
+                            #(nested)
                         }
                     }
                 }
@@ -111,10 +144,12 @@ fn render_item_blocks(
     depth: u32,
     file_path: &PathBuf,
     viewport: &Option<Viewport>,
+    reveals: Option<&Vec<Reveal>>,
 ) -> Vec<AnyElement<'static>> {
     blocks
         .iter()
-        .map(|block| match block {
+        .enumerate()
+        .map(|(i, block)| match block {
             Block::Paragraph { content, .. } => {
                 let inlines = render_inlines(
                     content,
@@ -139,6 +174,7 @@ fn render_item_blocks(
                     file_path: file_path.clone(),
                     viewport: viewport.clone(),
                     depth: depth + 1,
+                    reveal: reveals.and_then(|r| r.get(i).cloned()),
                 )
             }
             .into_any(),

@@ -131,6 +131,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     s.filename = path_str.clone();
                     if s.buf.to_text() != content {
                         s.buf = Buffer::new(&content);
+                        s.structure = Default::default();
                     }
                 }
             }
@@ -793,7 +794,12 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
 
             // Live graphics size adjustment (Normal/Visual modes): resize every
             // image / diagram / formula up or down and see the result at once.
-            if !is_editing_mode {
+            // In files with a code outline `[` / `]` are motions instead.
+            let has_outline = editor_state
+                .read()
+                .as_ref()
+                .is_some_and(|s| crate::syntax::is_supported(std::path::Path::new(&s.filename)));
+            if !is_editing_mode && !has_outline {
                 let delta = match code {
                     KeyCode::Char('[') => Some(-0.25),
                     KeyCode::Char(']') => Some(0.25),

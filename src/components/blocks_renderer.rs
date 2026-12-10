@@ -9,7 +9,8 @@ use crate::components::math_block::MathBlock;
 use crate::components::mermaid_block::MermaidBlock;
 use crate::components::paragraph::Paragraph;
 use crate::components::quote_block::QuoteBlock;
-use crate::components::raw_buffer::{CursorStyle, RawState};
+use crate::components::raw_buffer::{CursorStyle, LineDecor, RawState};
+use crate::components::reveal::{Reveal, line_start};
 use crate::components::scroll::{
     Viewport, block_gap, build_cumulative_heights, compute_scroll_into_view_target,
     estimate_block_height, find_cursor_block, visible_range_with_cursor,
@@ -19,6 +20,7 @@ use crate::components::table_block::TableBlock;
 use crate::components::thematic_break::ThematicBreak;
 use crate::debug;
 use crate::document::model::Block;
+use crate::document::source::CHUNK_LINES;
 use crate::output::graphics_manager::IMAGE_HEIGHT_CACHE;
 use crate::theme;
 use iocraft::prelude::*;
@@ -28,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Default, Props)]
-struct ScrollIntoViewContainerProps {
+pub(crate) struct ScrollIntoViewContainerProps {
     pub scroll_handle: Option<Ref<ScrollViewHandle>>,
     pub cursor_moved: bool,
     pub child: Option<Arc<dyn Fn() -> AnyElement<'static> + Send + Sync + 'static>>,
@@ -45,7 +47,7 @@ struct ScrollIntoViewContainerProps {
 }
 
 #[component]
-fn ScrollIntoViewContainer(
+pub(crate) fn ScrollIntoViewContainer(
     props: &ScrollIntoViewContainerProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
@@ -148,12 +150,14 @@ fn ScrollIntoViewContainer(
 }
 
 /// Renders a single block as a Markdown element, or — when `raw` is set — as
-/// its editable source.
+/// its editable source. Containers (lists, tables, quotes, footnotes) take
+/// `reveal` instead and switch only the parts the cursor or selection touches.
 fn render_block_element(
     block: &Block,
     file_path: &std::path::PathBuf,
     viewport: &Option<Viewport>,
     raw: Option<RawState>,
+    reveal: Option<Reveal>,
     muted: bool,
 ) -> AnyElement<'static> {
     let text_color = muted.then(theme::muted);
@@ -164,13 +168,13 @@ fn render_block_element(
         Block::Code { language, code, .. } => element!{CodeBlock(language: language.clone(), code: code.clone(), raw: raw.clone())}.into_any(),
         Block::Mermaid { source, .. } => element!{MermaidBlock(source: source.clone(), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
         Block::Math { content, display, .. } => element!{MathBlock(content: content.clone(), display: *display, viewport: viewport.clone(), raw: raw.clone())}.into_any(),
-        Block::Quote { children, .. } => element!{QuoteBlock(children: children.clone(), file_path: Some(file_path.clone()), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
-        Block::List { ordered, start, items, .. } => element!{ListBlock(ordered: *ordered, start: *start, items: items.clone(), file_path: file_path.clone(), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
-        Block::Table { headers, alignments, rows, .. } => element!{TableBlock(headers: headers.clone(), alignments: alignments.clone(), rows: rows.clone(), file_path: file_path.clone(), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
+        Block::Quote { children, .. } => element!{QuoteBlock(children: children.clone(), file_path: Some(file_path.clone()), viewport: viewport.clone(), reveal)}.into_any(),
+        Block::List { ordered, start, items, .. } => element!{ListBlock(ordered: *ordered, start: *start, items: items.clone(), file_path: file_path.clone(), viewport: viewport.clone(), reveal)}.into_any(),
+        Block::Table { headers, alignments, rows, .. } => element!{TableBlock(headers: headers.clone(), alignments: alignments.clone(), rows: rows.clone(), file_path: file_path.clone(), viewport: viewport.clone(), reveal)}.into_any(),
         Block::ThematicBreak{..} => element!{ThematicBreak(viewport: viewport.clone(), raw: raw.clone())}.into_any(),
         Block::Image { alt, url, title, .. } => element!{Image(url: url.clone(), file_path: file_path.clone(), title: title.clone(), alt: Some(alt.clone()), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
         Block::Html { content, .. } => element!{HtmlBlock(content: content.clone(), file_path: Some(file_path.clone()), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
-        Block::FootnoteDefinition { label, children, .. } => element!{FootnoteBlock(label: label.clone(), children: children.clone(), file_path: Some(file_path.clone()), viewport: viewport.clone(), raw: raw.clone())}.into_any(),
+        Block::FootnoteDefinition { label, children, .. } => element!{FootnoteBlock(label: label.clone(), children: children.clone(), file_path: Some(file_path.clone()), viewport: viewport.clone(), reveal)}.into_any(),
         Block::Source { lines, .. } => element!{SourceBlock(lines: lines.clone(), raw: raw.clone())}.into_any(),
     }
 }
@@ -182,7 +186,7 @@ pub const EDIT_GUTTER: u32 = 2;
 /// hangs in the left gutter (negative margin), so entering a block never
 /// shifts its text horizontally — the source appears exactly where the
 /// rendered block was.
-fn with_edit_marker(child: AnyElement<'static>, color: Color) -> AnyElement<'static> {
+pub(crate) fn with_edit_marker(child: AnyElement<'static>, color: Color) -> AnyElement<'static> {
     element! {
         View(
             flex_direction: FlexDirection::Column,
@@ -203,7 +207,7 @@ fn with_edit_marker(child: AnyElement<'static>, color: Color) -> AnyElement<'sta
 
 /// Splits `text` into lines and locates `rel_off` (a byte offset into `text`)
 /// as `(line index, byte column)`.
-fn locate_cursor(text: &str, rel_off: usize) -> (Option<usize>, usize) {
+pub(crate) fn locate_cursor(text: &str, rel_off: usize) -> (Option<usize>, usize) {
     let mut acc = 0usize;
     let mut found = (None, 0usize);
     for (idx, line) in text.split('\n').enumerate() {
@@ -240,6 +244,17 @@ pub struct BlocksRendererProps {
     pub tight: bool,
     /// Render prose in the secondary (muted) text color (block quotes).
     pub muted: bool,
+    /// For the blocks inside a container: where the cursor and selection are,
+    /// so the block they touch shows its source.
+    pub reveal: Option<Reveal>,
+}
+
+/// Blocks that reveal parts of themselves instead of switching as a whole.
+fn reveals_parts(block: &Block) -> bool {
+    matches!(
+        block,
+        Block::List { .. } | Block::Table { .. } | Block::Quote { .. } | Block::FootnoteDefinition { .. }
+    )
 }
 
 /// Renders a sequence of Markdown blocks with optional editor cursor overlay.
@@ -249,6 +264,8 @@ pub struct BlocksRendererProps {
 /// editor cursor (and any block touched by a visual selection) renders as its
 /// syntax-highlighted source instead, through the same component in every
 /// mode, so pressing `i`/`v`/`Esc` only changes the cursor and marker color.
+/// Containers are finer-grained: only the list item, table row or quoted
+/// block under the cursor shows its source.
 #[component]
 pub fn BlocksRenderer(
     props: &BlocksRendererProps,
@@ -292,6 +309,31 @@ pub fn BlocksRenderer(
         (None, None, Mode::Normal, false)
     };
     let top_level = props.editor_state.is_some();
+    // Source files with a code outline mark the scope around the cursor
+    // (or the selected lines) and can fold.
+    let code = props.editor_state.as_ref().and_then(|state_ref| {
+        let guard = state_ref.read();
+        let s = guard.as_ref()?;
+        let outline = s.outline()?;
+        let marked = if s.mode == Mode::Visual {
+            (s.row.min(s.visual_start.0), s.row.max(s.visual_start.0))
+        } else {
+            let folded = s.structure.folds.iter().filter(|f| f.0 == s.row).map(|f| f.1).max();
+            match folded {
+                Some(end) => (s.row, end),
+                None => outline.innermost(s.row).map_or((s.row, s.row), |sc| (sc.start, sc.end)),
+            }
+        };
+        let folds: Vec<(usize, usize)> = s.structure.folds.iter().copied().collect();
+        Some((marked, Arc::new(folds)))
+    });
+    let decor_for = |i: usize| {
+        code.as_ref().map(|(marked, folds)| LineDecor {
+            first_row: i * CHUNK_LINES,
+            marked: Some((*marked, mode.color())),
+            folds: folds.clone(),
+        })
+    };
 
     let block_counts = props.blocks.len();
 
@@ -302,6 +344,9 @@ pub fn BlocksRenderer(
     // heights for virtualized blocks until a resize or image load.
     let mut content_hasher = DefaultHasher::new();
     props.content.hash(&mut content_hasher);
+    if let Some((_, folds)) = &code {
+        folds.hash(&mut content_hasher);
+    }
     let cum_key = format!(
         "{}:{:016x}:{}:{}",
         block_counts,
@@ -312,7 +357,18 @@ pub fn BlocksRenderer(
     let mut cum_data = hooks.use_ref(|| (Vec::<u32>::new(), Vec::<usize>::new()));
     let mut cum_key_ref = hooks.use_ref(String::new);
     if *cum_key_ref.read() != cum_key {
-        cum_data.set(build_cumulative_heights(&props.blocks, &props.content, vw));
+        let (mut heights, starts) = build_cumulative_heights(&props.blocks, &props.content, vw);
+        if code.is_some() {
+            // Folded lines take no rows.
+            let mut hidden = 0u32;
+            for i in 0..block_counts {
+                if let (Some(decor), Block::Source { lines, .. }) = (decor_for(i), &props.blocks[i]) {
+                    hidden += (0..lines.len()).filter(|&n| decor.is_hidden(n)).count() as u32;
+                }
+                heights[i + 1] = heights[i + 1].saturating_sub(hidden);
+            }
+        }
+        cum_data.set((heights, starts));
         cum_key_ref.set(cum_key);
     }
 
@@ -386,6 +442,15 @@ pub fn BlocksRenderer(
         _ => CursorStyle::Block,
     };
 
+    // Shared with revealed list items, which slice their own source from it.
+    let content = Arc::new(if top_level { props.content.clone() } else { String::new() });
+
+    let nested_regions = props
+        .reveal
+        .as_ref()
+        .map(|r| r.child_regions(&props.blocks))
+        .unwrap_or_default();
+
     element! {
         View(flex_direction: FlexDirection::Column) {
             #(props.blocks.iter().enumerate().map(|(i, block)| {
@@ -414,7 +479,26 @@ pub fn BlocksRenderer(
                     vis_end.map_or(false, |end| span.0 <= end && span.1 >= start)
                 });
 
-                let raw_state = if is_cursor_here || is_selected {
+                // Containers reveal single parts rather than the whole block,
+                // and draw the edit marker and follow the cursor themselves.
+                let reveals_parts = reveals_parts(block);
+                let reveal = (reveals_parts && (is_cursor_here || is_selected)).then(|| Reveal {
+                    content: content.clone(),
+                    start: line_start(&content, span.0),
+                    end: next_span_start,
+                    indent: 0,
+                    cursor: cursor_offset.filter(|_| is_cursor_here),
+                    cursor_style,
+                    selection: vis_start.zip(vis_end).filter(|_| mode == Mode::Visual),
+                    marker: mode.color(),
+                    cursor_moved,
+                    scroll_handle: props.scroll_handle.clone(),
+                });
+                // Inside a container: this block's share of the region.
+                let nested = nested_regions.get(i).cloned();
+                let reveal = reveal.or_else(|| nested.clone().filter(|_| reveals_parts));
+
+                let raw_state = if !reveals_parts && (is_cursor_here || is_selected) {
                     let off = cursor_offset.unwrap_or(0);
                     // When the cursor sits in the blank gap after the block,
                     // extend the source view down to it so the cursor is
@@ -468,9 +552,26 @@ pub fn BlocksRenderer(
                 } else {
                     None
                 };
-                let cursor_row = raw_state.as_ref().and_then(|r| r.cursor_line);
+                // Source chunks in outlined files draw their own marker, line
+                // by line, instead of one beside the whole chunk.
+                let decor = match block {
+                    Block::Source { .. } => decor_for(i),
+                    _ => None,
+                };
+                let cursor_row = raw_state.as_ref().and_then(|r| r.cursor_line).map(|line| match &decor {
+                    Some(d) => (0..line).filter(|&n| !d.is_hidden(n)).count(),
+                    None => line,
+                });
 
-                let rendered = render_block_element(block, &file_path, &props.viewport, raw_state.clone(), props.muted);
+                let revealed_leaf = nested
+                    .filter(|_| !reveals_parts)
+                    .and_then(|r| r.source(r.start, r.end));
+                let rendered = revealed_leaf.unwrap_or_else(|| {
+                    match (block, &decor) {
+                        (Block::Source { lines, .. }, Some(decor)) => element!(SourceBlock(lines: lines.clone(), raw: raw_state.clone(), decor: Some(decor.clone()))).into_any(),
+                        _ => render_block_element(block, &file_path, &props.viewport, raw_state.clone(), reveal, props.muted),
+                    }
+                });
 
                 // Wrap with debug border/label if debug annotations are enabled
                 let rendered = if props.debug_annotations {
@@ -512,24 +613,29 @@ pub fn BlocksRenderer(
                     rendered
                 };
 
-                let body = if is_cursor_here {
+                let body = if reveals_parts {
+                    rendered
+                } else if is_cursor_here {
                     let block_clone = block.clone();
                     let file_path_clone = file_path.clone();
                     let viewport_clone = props.viewport.clone();
                     let raw_clone = raw_state.clone();
                     let marker = mode.color();
+                    let decor_clone = decor.clone();
                     let factory: Arc<dyn Fn() -> AnyElement<'static> + Send + Sync + 'static> =
-                        Arc::new(move || {
-                            with_edit_marker(
+                        Arc::new(move || match (&block_clone, &decor_clone) {
+                            (Block::Source { lines, .. }, Some(decor)) => element!(SourceBlock(lines: lines.clone(), raw: raw_clone.clone(), decor: Some(decor.clone()))).into_any(),
+                            _ => with_edit_marker(
                                 render_block_element(
                                     &block_clone,
                                     &file_path_clone,
                                     &viewport_clone,
                                     raw_clone.clone(),
+                                    None,
                                     false,
                                 ),
                                 marker,
-                            )
+                            ),
                         });
                     element! {
                         ScrollIntoViewContainer(
@@ -541,7 +647,7 @@ pub fn BlocksRenderer(
                             block_identity: Some(i as i32),
                         )
                     }.into_any()
-                } else if is_selected {
+                } else if is_selected && decor.is_none() {
                     with_edit_marker(rendered, theme::magenta())
                 } else {
                     rendered
@@ -650,6 +756,7 @@ mod tests {
                         content: vec![],
                         span: (0, 5),
                     }],
+                    span: (0, 6),
                 },
                 ListItem {
                     checked: None,
@@ -657,6 +764,7 @@ mod tests {
                         content: vec![],
                         span: (6, 10),
                     }],
+                    span: (6, 10),
                 },
             ],
             span: (0, 10),

@@ -885,6 +885,7 @@ fn parse_list(
     while *pos < events.len() {
         match &events[*pos].0 {
             Event::Start(Tag::Item) => {
+                let range = events[*pos].1.clone();
                 *pos += 1;
                 let mut checked = None;
                 if let Some((Event::TaskListMarker(c), _)) = events.get(*pos) {
@@ -892,7 +893,11 @@ fn parse_list(
                     *pos += 1;
                 }
                 let content = parse_blocks(events, pos);
-                items.push(ListItem { checked, content });
+                items.push(ListItem {
+                    checked,
+                    content,
+                    span: (range.start, range.end),
+                });
             }
             Event::End(TagEnd::List(_)) => {
                 end_offset = events[*pos].1.end;

@@ -72,6 +72,30 @@ pub fn handle_normal(s: &mut EditorState, code: KeyCode, ctrl: bool) -> bool {
                 s.count_buf.clear();
                 return false;
             }
+            'z' => {
+                if let KeyCode::Char(c) = code {
+                    s.fold_command(c);
+                }
+                s.count_buf.clear();
+                return false;
+            }
+            bracket @ ('[' | ']') => {
+                if let KeyCode::Char(c) = code {
+                    s.structure_motion(bracket == ']', c);
+                }
+                s.count_buf.clear();
+                return false;
+            }
+            // `i` / `a` after an operator: a text object follows.
+            object @ ('i' | 'a') => {
+                if let KeyCode::Char(c) = code {
+                    s.apply_text_object(object == 'a', c);
+                }
+                s.operator = None;
+                s.count_buf.clear();
+                s.clamp();
+                return false;
+            }
             'Z' => {
                 if code == KeyCode::Char('Z') {
                     let _ = std::fs::write(&s.filename, s.buf.to_text());
@@ -126,6 +150,20 @@ pub fn handle_normal(s: &mut EditorState, code: KeyCode, ctrl: bool) -> bool {
         }
         KeyCode::Char('0') if !s.count_buf.is_empty() => {
             s.count_buf.push('0');
+            return false;
+        }
+
+        // Text objects (`dif`, `yac`…) in files with a code outline.
+        KeyCode::Char(c @ ('i' | 'a'))
+            if matches!(s.operator, Some('d' | 'c' | 'y')) && s.outline().is_some() =>
+        {
+            s.pending = Some(c);
+            return false;
+        }
+
+        // Folds and structure motions
+        KeyCode::Char(c @ ('z' | '[' | ']')) if s.operator.is_none() => {
+            s.pending = Some(c);
             return false;
         }
 
@@ -452,8 +490,9 @@ pub fn handle_normal(s: &mut EditorState, code: KeyCode, ctrl: bool) -> bool {
                 s.execute_operator(op, dest, MotionType::Line, '"');
             } else {
                 for _ in 0..count {
-                    if s.row + 1 < s.buf.line_count() {
-                        s.row += 1;
+                    let next = s.row_below(s.row);
+                    if next != s.row {
+                        s.row = next;
                         s.col = s.buf.clamp_col(s.row, s.col_want, false);
                     }
                 }
@@ -468,7 +507,7 @@ pub fn handle_normal(s: &mut EditorState, code: KeyCode, ctrl: bool) -> bool {
             } else {
                 for _ in 0..count {
                     if s.row > 0 {
-                        s.row -= 1;
+                        s.row = s.row_above(s.row);
                         s.col = s.buf.clamp_col(s.row, s.col_want, false);
                     }
                 }

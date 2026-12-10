@@ -2,6 +2,7 @@ pub mod buffer;
 pub mod history;
 pub mod keymap;
 pub mod mode;
+pub mod structure;
 
 use crate::assets::math::{self, MathMode};
 
@@ -70,6 +71,8 @@ pub struct EditorState {
     /// Set by `:diff [a] [b]`: the sides to compare (old, new), as typed.
     /// The document opens the diff view and clears it.
     pub diff_requested: Option<(Option<String>, Option<String>)>,
+    /// Closed folds and the parsed structure of source files.
+    pub structure: structure::Structure,
 }
 
 impl EditorState {
@@ -101,6 +104,7 @@ impl EditorState {
             needs_rerender: false,
             help_requested: false,
             diff_requested: None,
+            structure: Default::default(),
         }
     }
 
