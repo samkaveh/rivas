@@ -22,7 +22,8 @@ protocol.
 - LaTeX-style math with two rendering modes:
   - **Unicode** (default): renders formulas as Unicode glyphs, works in any terminal.
   - **Image**: rasterizes via the Kitty graphics protocol for pixel-perfect layout.
-- Vim-style editing in place: the block under the cursor switches to its highlighted Markdown source, everything else stays rendered.
+- Vim-style editing in place: only what is under the cursor (a paragraph, list item, table row or quoted block) switches to its highlighted Markdown source, everything else stays rendered.
+- Structure-aware editing for Rust, Python, JavaScript and TypeScript: a marker follows the current function, loop or `if` branch, with folding, function / class motions and text objects.
 - A LazyVim-style `Space` menu that lists every action, so nothing has to be memorized.
 - Vim-style keyboard navigation in the rendered viewer.
 - Any text file, not just Markdown: source code, configs and plain text open syntax-highlighted (and editable) in the terminal and the browser; the browser also shows images.
@@ -87,9 +88,33 @@ rivas examples/all-rendering-cases.md
 
 Rivas edits in place with Neovim-style modes and keys. Move the cursor onto
 any block and it switches to its syntax-highlighted Markdown source, right
-where the rendered block was; a colored marker in the left margin shows the
-block you are on and your mode (blue Normal, green Insert, purple Visual).
-Press `i` to type, `Esc` to return to Normal mode, and `:w` to save.
+where the rendered block was; a colored marker in the left margin shows where
+you are and your mode (blue Normal, green Insert, purple Visual). Press `i` to
+type, `Esc` to return to Normal mode, and `:w` to save.
+
+In lists, tables, block quotes and footnotes only the part under the cursor
+switches: one list item, one table row, or one quoted block.
+
+### Code structure (Rust, Python, JavaScript, TypeScript)
+
+In Rust (`.rs`), Python (`.py`, `.pyi`), JavaScript (`.js`, `.jsx`, `.mjs`,
+`.cjs`) and TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`) files the marker runs
+beside the innermost function, class, loop or branch around the cursor, using
+[tree-sitter](https://tree-sitter.github.io/).
+
+| Keys | Action |
+|---|---|
+| `za` | Fold or unfold the scope under the cursor |
+| `zc` / `zo` | Close / open a fold |
+| `zM` / `zR` | Close / open all folds |
+| `]f` / `[f` | Next / previous function |
+| `]c` / `[c` | Next / previous class, struct, `impl` or interface |
+| `if` / `af` | Text object: function body / whole function |
+| `ic` / `ac` | Text object: class body / whole class |
+| `is` / `as` | Text object: current scope's body / whole scope |
+
+Text objects work with `d`, `c`, `y` and in Visual mode (`dif`, `yac`, `vis`).
+In these files `[` and `]` are motions; resize graphics from the `Space u` menu.
 
 ### The Space menu
 

@@ -1,6 +1,5 @@
 use crate::components::blocks_renderer::BlocksRenderer;
-use crate::components::highlight::{MARKDOWN, UseHighlight};
-use crate::components::raw_buffer::{RawBuffer, RawState};
+use crate::components::reveal::Reveal;
 use crate::components::scroll::Viewport;
 use crate::document::model::Block;
 use crate::theme;
@@ -18,45 +17,59 @@ pub struct FootnoteBlockProps {
     pub file_path: Option<PathBuf>,
     /// Optional viewport dimensions for responsive rendering.
     pub viewport: Option<Viewport>,
-    /// Optional raw buffer + cursor for the Normal-mode source view.
-    pub raw: Option<RawState>,
+    /// Cursor / selection when it touches this footnote: the block it lands
+    /// on shows its source.
+    pub reveal: Option<Reveal>,
 }
 
 /// Renders a footnote definition (`[^label]: ...`) with a dim marker and its
 /// body indented underneath.
 #[component]
-pub fn FootnoteBlock(
-    props: &FootnoteBlockProps,
-    mut hooks: Hooks,
-) -> impl Into<AnyElement<'static>> {
+pub fn FootnoteBlock(props: &FootnoteBlockProps) -> impl Into<AnyElement<'static>> {
     let file_path = props.file_path.clone().unwrap_or_default();
-    let source = props.raw.as_ref().map(|r| r.text.as_str()).unwrap_or("");
-    let highlighted = hooks.use_cached_highlight(source, MARKDOWN, theme::fg());
+    // Marker column sized to the label ("[^" + label + "] " + one cell gap)
+    // so longer names like `note` never overflow and wrap their closing bracket.
+    let marker_width = (props.label.chars().count() + 5).max(6) as u32;
 
-    if let Some(mut raw) = props.raw.clone() {
-        raw.highlight = Some(highlighted);
+    let regions = props
+        .reveal
+        .as_ref()
+        .map(|r| r.child_regions(&props.children))
+        .unwrap_or_default();
+    // The first block shares its line with the label, so its source replaces
+    // both; the rest of the body stays indented beneath.
+    let first = regions.first().and_then(|r| r.source(r.start, r.end));
+    if let Some(source) = first {
+        let rest_reveal = props.reveal.as_ref().zip(regions.get(1)).map(|(r, next)| {
+            r.narrowed(next.start, r.end).indented(marker_width)
+        });
         return element! {
-            View(background_color: theme::dark_bg()) {
-                RawBuffer(raw: raw, color: theme::fg())
+            View(flex_direction: FlexDirection::Column) {
+                #(Some(source))
+                View(flex_direction: FlexDirection::Column, padding_left: marker_width) {
+                    BlocksRenderer(
+                        blocks: props.children.get(1..).unwrap_or_default().to_vec(),
+                        file_path: file_path,
+                        viewport: props.viewport.clone(),
+                        reveal: rest_reveal,
+                    )
+                }
             }
         }
         .into_any();
     }
-
-    // Marker column sized to the label ("[^" + label + "] " + one cell gap)
-    // so longer names like `note` never overflow and wrap their closing bracket.
-    let marker_width = (props.label.chars().count() + 5).max(6) as u32;
 
     element! {
         View(flex_direction: FlexDirection::Row) {
             View(width: marker_width) {
                 Text(content: format!("[^{}] ", props.label), color: theme::comment())
             }
-            View(flex_grow: 1.0) {
+            View(flex_grow: 1.0, flex_direction: FlexDirection::Column) {
                 BlocksRenderer(
                     blocks: props.children.clone(),
                     file_path: file_path,
                     viewport: props.viewport.clone(),
+                    reveal: props.reveal.clone().map(|r| r.indented(marker_width)),
                 )
             }
         }

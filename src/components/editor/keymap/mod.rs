@@ -20,11 +20,16 @@ mod visual;
 /// Returns `true` if the editor should quit (e.g., `:q`, `ZZ`).
 pub fn handle_key(s: &mut EditorState, code: KeyCode, ctrl: bool) -> bool {
     s.message.clear();
-    match s.mode.clone() {
+    let before = (s.row, s.buf.line_count());
+    let paging = matches!(code, KeyCode::PageUp | KeyCode::PageDown)
+        || (ctrl && matches!(code, KeyCode::Char('d' | 'u' | 'f' | 'b')));
+    let quit = match s.mode.clone() {
         Mode::Insert => insert::handle_insert(s, code, ctrl),
         Mode::Command => cmdline::handle_cmdline(s, code),
         Mode::Search { forward } => search::handle_search(s, code, forward),
         Mode::Visual => visual::handle_visual(s, code),
         Mode::Normal => normal::handle_normal(s, code, ctrl),
-    }
+    };
+    s.settle_folds(before, paging);
+    quit
 }

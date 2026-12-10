@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use iocraft::prelude::*;
 
-use crate::components::raw_buffer::{RawBuffer, RawState, clip_markers, clip_spans, display_window};
+use crate::components::raw_buffer::{
+    LineDecor, RawBuffer, RawState, clip_markers, clip_spans, display_window,
+};
 use crate::theme;
 
 /// Properties for the [`SourceBlock`] component.
@@ -12,6 +14,8 @@ pub struct SourceBlockProps {
     pub lines: Arc<Vec<Vec<(String, Color)>>>,
     /// Raw buffer + cursor when the chunk is being edited.
     pub raw: Option<RawState>,
+    /// Scope marker and folds, for languages with a code outline.
+    pub decor: Option<LineDecor>,
 }
 
 /// One chunk of a source or plain-text file. The rendered and the editable
@@ -25,14 +29,14 @@ pub fn SourceBlock(props: &SourceBlockProps, _hooks: Hooks) -> impl Into<AnyElem
         raw.highlight = Some(props.lines.as_ref().clone());
         return element! {
             View(flex_direction: FlexDirection::Column) {
-                RawBuffer(raw: raw, color: theme::fg())
+                RawBuffer(raw: raw, color: theme::fg(), decor: props.decor.clone())
             }
         };
     }
 
     element! {
         View(flex_direction: FlexDirection::Column) {
-            #(props.lines.iter().map(|spans| {
+            #(props.lines.iter().enumerate().filter_map(|(idx, spans)| {
                 // Very long lines (minified code, data URIs) show only their
                 // start; see `display_window`.
                 let line: String = spans.iter().map(|(t, _)| t.as_str()).collect();
@@ -54,7 +58,10 @@ pub fn SourceBlock(props: &SourceBlockProps, _hooks: Hooks) -> impl Into<AnyElem
                 if contents.is_empty() {
                     contents.push(MixedTextContent::new(" "));
                 }
-                element! { MixedText(contents: contents, wrap: TextWrap::Wrap) }.into_any()
+                match &props.decor {
+                    Some(decor) => decor.line(idx, contents),
+                    None => Some(element!(MixedText(contents: contents, wrap: TextWrap::Wrap)).into_any()),
+                }
             }))
         }
     }
@@ -82,6 +89,23 @@ mod tests {
         let text = "fn main() {\n\n    let x = 1;\n}\n";
         let out = element!(SourceBlock(lines: first_chunk(text))).to_string();
         assert_eq!(trimmed(out), vec!["fn main() {", "", "    let x = 1;", "}"]);
+    }
+
+    #[test]
+    fn marks_the_scope_and_hides_folded_lines() {
+        let text = "fn a() {\n    if x {\n        y();\n    }\n}";
+        let decor = LineDecor {
+            first_row: 0,
+            marked: Some(((1, 3), theme::blue())),
+            folds: Arc::new(vec![(1, 3)]),
+        };
+        let out = element! {
+            View(width: 40, padding_left: 2, flex_direction: FlexDirection::Column) {
+                SourceBlock(lines: first_chunk(text), decor: Some(decor))
+            }
+        }
+        .to_string();
+        assert_eq!(trimmed(out), vec!["  fn a() {", "▎     if x {  ⋯ 2 lines", "  }"]);
     }
 
     #[test]

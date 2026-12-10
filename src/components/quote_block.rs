@@ -1,6 +1,5 @@
 use crate::components::blocks_renderer::BlocksRenderer;
-use crate::components::highlight::{MARKDOWN, UseHighlight};
-use crate::components::raw_buffer::{RawBuffer, RawState};
+use crate::components::reveal::Reveal;
 use crate::components::scroll::Viewport;
 use crate::document::model::Block;
 use crate::theme;
@@ -16,8 +15,9 @@ pub struct QuoteBlockProps {
     pub file_path: Option<PathBuf>,
     /// Optional viewport dimensions for responsive rendering.
     pub viewport: Option<Viewport>,
-    /// Optional raw buffer + cursor for the Normal-mode source view.
-    pub raw: Option<RawState>,
+    /// Cursor / selection when it touches this quote: the quoted block it
+    /// lands on shows its source.
+    pub reveal: Option<Reveal>,
 }
 
 /// A left-edge-only border drawn with `▎`, used for block quotes so the bar
@@ -38,18 +38,10 @@ pub fn quote_bar() -> BorderStyle {
 /// Renders a blockquote: a full-height accent bar and the quoted blocks set
 /// in a softer color, with no background box (quotes recede; code advances).
 #[component]
-pub fn QuoteBlock(props: &QuoteBlockProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+pub fn QuoteBlock(props: &QuoteBlockProps) -> impl Into<AnyElement<'static>> {
     let file_path = props.file_path.clone().unwrap_or_default();
-    let source = props.raw.as_ref().map(|r| r.text.as_str()).unwrap_or("");
-    let highlighted = hooks.use_cached_highlight(source, MARKDOWN, theme::fg());
-    if let Some(mut raw) = props.raw.clone() {
-        raw.highlight = Some(highlighted);
-        return element! {
-            View(background_color: theme::dark_bg()) {
-                RawBuffer(raw: raw, color: theme::fg())
-            }
-        };
-    }
+    // The bar and its padding.
+    let reveal = props.reveal.clone().map(|r| r.indented(3));
     element! {
         View(
             flex_direction: FlexDirection::Column,
@@ -63,6 +55,7 @@ pub fn QuoteBlock(props: &QuoteBlockProps, mut hooks: Hooks) -> impl Into<AnyEle
                 file_path: file_path,
                 viewport: props.viewport.clone(),
                 muted: true,
+                reveal,
             )
         }
     }

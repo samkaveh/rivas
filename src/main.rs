@@ -16,6 +16,7 @@ mod filetype;
 mod lib_file_cache;
 mod output;
 mod server;
+mod syntax;
 mod theme;
 
 use crate::components::document::Document;

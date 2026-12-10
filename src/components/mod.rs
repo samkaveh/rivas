@@ -40,6 +40,8 @@ pub mod paragraph;
 pub mod quote_block;
 /// Normal-mode raw buffer view with cursor, rendered inside block components.
 pub mod raw_buffer;
+/// Shows the source of just the part of a block under the cursor.
+pub mod reveal;
 /// Scroll viewport management and scroll-into-view behavior.
 pub mod scroll;
 /// Highlighted chunk of a source or plain-text file.

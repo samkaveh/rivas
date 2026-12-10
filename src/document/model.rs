@@ -80,6 +80,9 @@ pub struct ListItem {
     pub checked: Option<bool>,
     /// Nested blocks contained in this list item.
     pub content: Vec<Block>,
+    /// Byte range `[start, end)` of the item in the source, from its marker
+    /// through any nested lists.
+    pub span: (usize, usize),
 }
 
 /// A single cell in a Markdown table, containing inline content.

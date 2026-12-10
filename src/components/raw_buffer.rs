@@ -1,5 +1,6 @@
 use iocraft::prelude::*;
 
+use crate::components::blocks_renderer::with_edit_marker;
 use crate::theme;
 
 /// How the editing cursor is drawn inside a raw (source) block.
@@ -33,6 +34,46 @@ pub struct RawState {
     pub highlight: Option<Vec<Vec<(String, Color)>>>,
 }
 
+/// Per-line decoration for source files with a code outline: the marker
+/// beside the current scope, and closed folds. Line numbers are file-wide.
+#[derive(Clone)]
+pub struct LineDecor {
+    /// File line number of the block's first line.
+    pub first_row: usize,
+    /// Lines the marker runs beside (inclusive), and its color.
+    pub marked: Option<((usize, usize), Color)>,
+    /// Closed folds as `(header line, last line)`.
+    pub folds: std::sync::Arc<Vec<(usize, usize)>>,
+}
+
+impl LineDecor {
+    /// Whether line `idx` of the block is inside a closed fold.
+    pub fn is_hidden(&self, idx: usize) -> bool {
+        let row = self.first_row + idx;
+        self.folds.iter().any(|&(a, b)| a < row && row <= b)
+    }
+
+    /// Adds the fold summary and scope marker to line `idx` of the block;
+    /// `None` when a closed fold hides it.
+    pub fn line(&self, idx: usize, mut contents: Vec<MixedTextContent>) -> Option<AnyElement<'static>> {
+        if self.is_hidden(idx) {
+            return None;
+        }
+        let row = self.first_row + idx;
+        // Several folds can start on one line; the longest one wins.
+        if let Some(end) = self.folds.iter().filter(|f| f.0 == row).map(|f| f.1).max() {
+            let hidden = end - row;
+            let noun = if hidden == 1 { "line" } else { "lines" };
+            contents.push(MixedTextContent::new(format!("  ⋯ {hidden} {noun}")).color(theme::comment()));
+        }
+        let text = element!(MixedText(contents: contents, wrap: TextWrap::Wrap)).into_any();
+        Some(match self.marked {
+            Some(((a, b), color)) if a <= row && row <= b => with_edit_marker(text, color),
+            _ => text,
+        })
+    }
+}
+
 /// Props for the [`RawBuffer`] component.
 #[derive(Default, Props)]
 pub struct RawBufferProps {
@@ -40,6 +81,8 @@ pub struct RawBufferProps {
     pub raw: Option<RawState>,
     /// Foreground color for the raw text (used when highlighting is absent).
     pub color: Option<Color>,
+    /// Scope marker and folds, for source files.
+    pub decor: Option<LineDecor>,
 }
 
 /// Per-character styling class used to group a line into styled runs.
@@ -193,7 +236,7 @@ pub fn RawBuffer(props: &RawBufferProps, _hooks: Hooks) -> impl Into<AnyElement<
         raw.text
             .split('\n')
             .enumerate()
-            .map(|(idx, line)| {
+            .filter_map(|(idx, line)| {
                 let mut spans: Vec<(String, Color)> = highlight
                     .as_ref()
                     .and_then(|h| h.get(idx).cloned())
@@ -230,10 +273,10 @@ pub fn RawBuffer(props: &RawBufferProps, _hooks: Hooks) -> impl Into<AnyElement<
                     }
                 }
                 line_start += line.len() + 1;
-                element! {
-                    MixedText(contents: contents, wrap: TextWrap::Wrap)
+                match &props.decor {
+                    Some(decor) => decor.line(idx, contents),
+                    None => Some(element!(MixedText(contents: contents, wrap: TextWrap::Wrap)).into_any()),
                 }
-                .into_any()
             })
             .collect::<Vec<_>>()
     });

@@ -1,11 +1,11 @@
-use crate::components::highlight::{MARKDOWN, UseHighlight};
 use crate::components::inline_renderer::render_inlines;
-use crate::components::raw_buffer::{RawBuffer, RawState};
+use crate::components::reveal::{Reveal, SourceLines};
 use crate::components::scroll::Viewport;
 use crate::document::model::{Alignment, TableCell, inlines_to_text};
 use crate::theme;
 use iocraft::prelude::*;
 use std::path::PathBuf;
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 /// Properties for the [`TableBlock`] component.
@@ -21,29 +21,18 @@ pub struct TableBlockProps {
     pub file_path: PathBuf,
     /// Optional viewport dimensions for responsive rendering.
     pub viewport: Option<Viewport>,
-    /// Optional raw buffer + cursor for the Normal-mode source view.
-    pub raw: Option<RawState>,
+    /// Cursor / selection when it touches this table: the rows it lands on
+    /// show their source.
+    pub reveal: Option<Reveal>,
 }
 
 /// Renders a Markdown table with alignment support and styled borders.
 ///
 /// Calculates column widths from content, renders headers with bold styling,
-/// and applies alignment to each cell.
+/// and applies alignment to each cell. While editing, only the row under the
+/// cursor turns into its Markdown source, inside the table.
 #[component]
-pub fn TableBlock(props: &TableBlockProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let source = props.raw.as_ref().map(|r| r.text.as_str()).unwrap_or("");
-    let highlighted = hooks.use_cached_highlight(source, MARKDOWN, theme::fg());
-
-    if let Some(mut raw) = props.raw.clone() {
-        raw.highlight = Some(highlighted);
-        return element! {
-            View(background_color: theme::dark_bg()) {
-                RawBuffer(raw: raw, color: theme::fg())
-            }
-        }
-        .into_any();
-    }
-
+pub fn TableBlock(props: &TableBlockProps) -> impl Into<AnyElement<'static>> {
     let ncols = props.headers.len();
     if ncols == 0 {
         return element! {
@@ -109,33 +98,99 @@ pub fn TableBlock(props: &TableBlockProps, mut hooks: Hooks) -> impl Into<AnyEle
     }
     let table_width = col_widths.iter().sum::<u32>() + 2; // + outer border
 
-    element! {
+    // One source line per row: header, delimiter, then the body. Whatever
+    // follows in the region is the blank gap after the table.
+    let mut lines = Vec::new();
+    if let Some(r) = &props.reveal {
+        let mut at = r.start;
+        while lines.len() < props.rows.len() + 2 && at < r.end {
+            let next = r.content[at..r.end].find('\n').map_or(r.end, |i| at + i + 1);
+            lines.push((at, next));
+            at = next;
+        }
+    }
+    let sources: Vec<_> = lines
+        .iter()
+        .map(|&(a, b)| props.reveal.as_ref().and_then(|r| r.raw_state(a, b)))
+        .collect();
+    let after = props
+        .reveal
+        .as_ref()
+        .zip(lines.last())
+        .filter(|(r, last)| last.1 < r.end || r.content[..last.1].ends_with('\n'))
+        .and_then(|(r, last)| r.source(last.1, r.end));
+    // Widen the box if a source row needs it, so it doesn't wrap.
+    let source_width = sources
+        .iter()
+        .flatten()
+        .map(|(raw, _, _)| UnicodeWidthStr::width(raw.text.as_str()) as u32 + 3)
+        .max()
+        .unwrap_or(0);
+    let table_width = table_width.max(source_width.min(max_table_width + 2));
+    // The source view of line `n`, with the edit marker in the document
+    // gutter (left of the table border).
+    let source_row = |n: usize| -> Option<AnyElement<'static>> {
+        let (raw, marker, has_cursor) = sources.get(n)?.clone()?;
+        let reveal = props.reveal.as_ref()?;
+        let gutter = -(reveal.indent as i32) - 3;
+        let view: Arc<dyn Fn() -> AnyElement<'static> + Send + Sync> = Arc::new(move || {
+            element! {
+                View(flex_direction: FlexDirection::Column) {
+                    View(position: Position::Absolute, left: gutter, top: 0) {
+                        Text(content: "▎", color: marker)
+                    }
+                    SourceLines(raw: Some(raw.clone()))
+                }
+            }
+            .into_any()
+        });
+        Some(if has_cursor {
+            reveal.follow_cursor(view, Some(0), lines[n].0)
+        } else {
+            view()
+        })
+    };
+    let header_source = source_row(0);
+    let delimiter_source = source_row(1);
+
+    let header = header_source.unwrap_or_else(|| element! {
+        View(flex_direction: FlexDirection::Row, background_color: theme::surface()) {
+            #(props.headers.iter().enumerate().map(|(i, cell)| {
+                let alignment = props.alignments.get(i).cloned().unwrap_or(Alignment::None);
+                let justify = match alignment {
+                    Alignment::Left | Alignment::None => JustifyContent::Start,
+                    Alignment::Center => JustifyContent::Center,
+                    Alignment::Right => JustifyContent::End,
+                };
+                element! {
+                    View(width: col_widths[i], justify_content: justify, padding_left: 1, padding_right: 1) {
+                        View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap) {
+                            #(render_inlines(&cell.content, theme::fg(), true, Some(&props.file_path), props.viewport.as_ref().and_then(|v| v.height), props.viewport.as_ref().and_then(|v| v.width)))
+                        }
+                    }
+                }.into_any()
+            }))
+        }
+    }.into_any());
+    // The rule under the header, or the delimiter line's source in its place.
+    let rule = delimiter_source.unwrap_or_else(|| element! {
+        View(height: 1, border_style: BorderStyle::Single, border_edges: Edges::Bottom, border_color: theme::border())
+    }.into_any());
+
+    let table = element! {
         View(
             flex_direction: FlexDirection::Column,
             border_style: BorderStyle::Round,
             border_color: theme::border(),
             width: table_width,
         ) {
-            // Header Row
-            View(flex_direction: FlexDirection::Row, border_style: BorderStyle::Single, border_edges: Edges::Bottom, border_color: theme::border(), background_color: theme::surface()) {
-                #(props.headers.iter().enumerate().map(|(i, cell)| {
-                    let alignment = props.alignments.get(i).cloned().unwrap_or(Alignment::None);
-                    let justify = match alignment {
-                        Alignment::Left | Alignment::None => JustifyContent::Start,
-                        Alignment::Center => JustifyContent::Center,
-                        Alignment::Right => JustifyContent::End,
-                    };
-                    element! {
-                        View(width: col_widths[i], justify_content: justify, padding_left: 1, padding_right: 1) {
-                            View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap) {
-                                #(render_inlines(&cell.content, theme::fg(), true, Some(&props.file_path), props.viewport.as_ref().and_then(|v| v.height), props.viewport.as_ref().and_then(|v| v.width)))
-                            }
-                        }
-                    }.into_any()
-                }))
-            }
+            #(Some(header))
+            #(Some(rule))
             // Data Rows
             #(props.rows.iter().enumerate().map(|(row_idx, row)| {
+                if let Some(source) = source_row(row_idx + 2) {
+                    return source;
+                }
                 element! {
                     View(
                         flex_direction: FlexDirection::Row,
@@ -161,5 +216,17 @@ pub fn TableBlock(props: &TableBlockProps, mut hooks: Hooks) -> impl Into<AnyEle
                 }.into_any()
             }))
         }
-    }.into_any()
+    }
+    .into_any();
+
+    match after {
+        Some(after) => element! {
+            View(flex_direction: FlexDirection::Column) {
+                #(Some(table))
+                #(Some(after))
+            }
+        }
+        .into_any(),
+        None => table,
+    }
 }

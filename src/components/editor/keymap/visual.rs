@@ -10,7 +10,27 @@ use super::super::{EditorState, Mode};
 ///
 /// Always returns `false` (visual mode never triggers a quit).
 pub fn handle_visual(s: &mut EditorState, code: KeyCode) -> bool {
+    // The second key of a text object (`vaf`, `vis`…).
+    if let Some(object @ ('i' | 'a')) = s.pending {
+        s.pending = None;
+        if let KeyCode::Char(c) = code {
+            s.apply_text_object(object == 'a', c);
+        }
+        return false;
+    }
     match code {
+        KeyCode::Char(c @ ('i' | 'a')) if s.outline().is_some() => {
+            s.pending = Some(c);
+        }
+        // Up / down step over closed folds.
+        KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up
+            if !s.structure.folds.is_empty() =>
+        {
+            let down = matches!(code, KeyCode::Char('j') | KeyCode::Down);
+            s.row = if down { s.row_below(s.row) } else { s.row_above(s.row) };
+            s.col = s.buf.clamp_col(s.row, s.col_want, false);
+            s.needs_rerender = true;
+        }
         KeyCode::Esc | KeyCode::Char('v') => {
             s.mode = Mode::Normal;
         }
