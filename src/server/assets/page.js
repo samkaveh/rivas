@@ -597,8 +597,13 @@
   };
 
   // ── Live reload (server-sent events) ────────────────────────────────────
+  // Browsers allow only about six connections per server, shared by all its
+  // tabs, and this one never closes. Only visible tabs hold it, or a handful
+  // of open tabs would leave every later request waiting forever.
+  let es = null;
   function connectLive() {
-    const es = new EventSource('/api/events');
+    if (es || document.hidden) return;
+    es = new EventSource('/api/events');
     es.onopen = () => setLive('', 'Live');
     es.onerror = () => setLive('offline', 'Offline');
     es.onmessage = (e) => {
@@ -608,6 +613,18 @@
       refresh();
     };
   }
+  function disconnectLive() {
+    es?.close();
+    es = null;
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { disconnectLive(); return; }
+    connectLive();
+    // Catch up on anything saved while the tab was in the background.
+    if (!(editor.active && editor.dirty)) refresh();
+  });
+  window.addEventListener('pagehide', disconnectLive);
+  window.addEventListener('pageshow', connectLive);
 
   // ── Events ──────────────────────────────────────────────────────────────
   document.addEventListener('click', (e) => {
