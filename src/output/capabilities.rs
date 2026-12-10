@@ -118,7 +118,7 @@ fn detect_kitty() -> bool {
     let t = std::env::var("TERM").unwrap_or_default();
     let p = std::env::var("TERM_PROGRAM").unwrap_or_default();
     t.contains("kitty")
-        || ["kitty", "wezterm", "ghostty"]
+        || ["kitty", "wezterm", "ghostty", "rex"]
             .iter()
             .any(|k| p.eq_ignore_ascii_case(k))
 }

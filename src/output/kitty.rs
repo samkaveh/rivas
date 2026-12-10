@@ -7,10 +7,10 @@ const CHUNK_SIZE: usize = 4096;
 
 /// Returns `true` if the terminal supports the Kitty graphics protocol.
 ///
-/// Checks `$TERM_PROGRAM` for kitty/WezTerm/ghostty, or `$TERM` for `kitty`.
+/// Checks `$TERM_PROGRAM` for kitty/WezTerm/ghostty/rex, or `$TERM` for `kitty`.
 pub fn is_supported() -> bool {
     if let Ok(term) = std::env::var("TERM_PROGRAM") {
-        return matches!(term.as_str(), "kitty" | "WezTerm" | "ghostty");
+        return matches!(term.as_str(), "kitty" | "WezTerm" | "ghostty" | "rex");
     }
     if let Ok(term) = std::env::var("TERM") {
         return term.contains("kitty");

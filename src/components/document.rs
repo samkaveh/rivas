@@ -4,7 +4,10 @@ use iocraft::prelude::*;
 
 use crate::components::blocks_renderer::BlocksRenderer;
 use crate::components::editor::{Buffer, EditorState, Mode, handle_key};
+use crate::components::diff_view::{self, DiffState, Outcome as DiffOutcome, Pick};
 use crate::components::help::HelpOverlay;
+use crate::components::leader::DiffPreset;
+use crate::diff::Side;
 use crate::components::leader::{self, LeaderAction, LeaderMenu, Step};
 use crate::components::file_tree::{FileNode, FileTreePanel, tree_rows};
 use crate::components::scroll::{
@@ -214,6 +217,54 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     });
     // Keyboard reference overlay (F1 / `:help`).
     let show_help = hooks.use_state(|| false);
+    // The diff view, shown in place of the document while open.
+    let diff = hooks.use_ref(|| None::<DiffState>);
+    // Where the document was scrolled when the diff view replaced it.
+    let diff_return_scroll = hooks.use_ref(|| None::<i32>);
+    // Opening another file while comparing keeps the diff view, on that file.
+    let retargeted = diff
+        .read()
+        .as_ref()
+        .filter(|d| d.file() != props.file_path && props.file_path.is_file())
+        .map(|d| d.retarget(&props.file_path, Some(props.content.clone())));
+    if let Some(next) = retargeted {
+        let mut diff = diff.clone();
+        *diff.write() = Some(next);
+        // The remembered scroll offset belonged to the previous file.
+        let mut back = diff_return_scroll.clone();
+        back.set(None);
+    }
+    if diff.read().is_some() {
+        // The document's scroll view unmounts while the diff is shown: drop
+        // the handle's link to it (its state dies with it), remembering the
+        // offset to restore when the document comes back.
+        if diff_return_scroll.get().is_none() && scroll_handle.read().content_height() > 0 {
+            let mut back = diff_return_scroll.clone();
+            back.set(Some(scroll_handle.read().scroll_offset()));
+        }
+        let mut handle = scroll_handle.clone();
+        *handle.write() = ScrollViewHandle::default();
+    }
+    hooks.use_effect(
+        {
+            let mut back = diff_return_scroll.clone();
+            let mut handle = scroll_handle.clone();
+            let open = diff.read().is_some();
+            move || {
+                if open {
+                    return;
+                }
+                if let Some(off) = back.get() {
+                    // Wait for the remounted view to measure its content.
+                    if handle.read().content_height() as i32 > off {
+                        handle.write().scroll_to(off);
+                        back.set(None);
+                    }
+                }
+            }
+        },
+        (diff.read().is_some(), scroll_handle.read().content_height()),
+    );
     // Whether the explorer (rather than the document) receives keys.
     let tree_focus = hooks.use_state(|| props.initial_show_tree.unwrap_or(false));
     // Keys typed after Space while the leader menu is open.
@@ -300,6 +351,9 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         let mut tree_search = tree_search.clone();
         let mut tree_searching = tree_searching.clone();
         let mut show_help = show_help.clone();
+        let mut diff = diff.clone();
+        let mut diff_return_scroll = diff_return_scroll.clone();
+        let diff_file = props.file_path.clone();
         let mut tree_focus = tree_focus.clone();
         let mut leader = leader.clone();
         let on_app_action = props.on_app_action.clone();
@@ -340,6 +394,53 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             }
             if code == KeyCode::F(1) {
                 show_help.set(true);
+                tick.set(tick.get().wrapping_add(1));
+                return;
+            }
+
+            // ── Diff view ──────────────────────────────────────────────────
+            // While open it owns the keyboard, except for the leader menu and
+            // the explorer, so other files can be picked without leaving it.
+            let picking = diff.read().as_ref().is_some_and(|d| d.picker.is_some());
+            let for_app = !picking
+                && ((show_tree.get() && tree_focus.get())
+                    || matches!(code, KeyCode::Char(' ') | KeyCode::Char('\\'))
+                    || (show_tree.get()
+                        && (code == KeyCode::Tab || (ctrl && code == KeyCode::Char('h')))));
+            if diff.read().is_some() && leader.read().is_none() && !for_app {
+                let pane_h = vh.unwrap_or(24).saturating_sub(1);
+                let outcome = diff.write().as_mut().map(|d| d.handle_key(code, ctrl, pane_h));
+                match outcome {
+                    Some(DiffOutcome::Close) => *diff.write() = None,
+                    Some(DiffOutcome::File(forward)) => {
+                        let dir = tree_base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+                        match crate::diff::adjacent_change(&dir, &diff_file, forward) {
+                            Ok(path) => {
+                                if let Some(handler) = &on_open_file {
+                                    handler(path);
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(d) = diff.write().as_mut() {
+                                    d.notice = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    Some(DiffOutcome::Jump(line)) => {
+                        *diff.write() = None;
+                        // The cursor decides where the document scrolls.
+                        diff_return_scroll.set(None);
+                        if let Some(s) = editor_state.write().as_mut() {
+                            s.row = line.min(s.buf.line_count().saturating_sub(1));
+                            s.col = s.buf.first_non_blank(s.row);
+                            s.col_want = s.col;
+                            s.needs_rerender = true;
+                        }
+                        tree_focus.set(false);
+                    }
+                    _ => {}
+                }
                 tick.set(tick.get().wrapping_add(1));
                 return;
             }
@@ -476,6 +577,11 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     LeaderAction::GrowGraphics => adjust_graphics(0.25),
                     LeaderAction::ShrinkGraphics => adjust_graphics(-0.25),
                     LeaderAction::Keymaps => show_help.set(true),
+                    LeaderAction::Diff(preset) => {
+                        let buffer = editor_state.read().as_ref().map(|s| s.buf.to_text());
+                        open_diff(&mut diff, &diff_file, buffer, preset, &mut editor_state);
+                        tree_focus.set(false);
+                    }
                 }
                 tick.set(tick.get().wrapping_add(1));
                 if quit {
@@ -644,6 +750,17 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     show_help.set(true);
                     rerender = true;
                 }
+                if let Some(sides) = s.diff_requested.take() {
+                    let buffer = Some(s.buf.to_text());
+                    let file = diff_file.clone();
+                    match command_sides(&file, &sides) {
+                        Ok(pair) => {
+                            *diff.write() = Some(DiffState::new(&file, buffer, pair.0, pair.1));
+                        }
+                        Err(e) => s.message = e,
+                    }
+                    rerender = true;
+                }
 
                 // Update global cursor offset
                 if let Some(mut off_ref) = cursor_offset.clone() {
@@ -784,30 +901,28 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         (current_mode.label(), current_mode.color())
     };
     let leader_path = leader.read().clone();
+    // The diff view replaces the document pane while open.
+    let diff_pane = {
+        let guard = diff.read();
+        guard.as_ref().map(|d| diff_view::view(d, pane_w, content_vh.unwrap_or(24)))
+    };
+    let diff_status = diff.read().as_ref().map(|d| d.status());
+    let (mode_label, mode_color) = if diff_status.is_some() { ("DIFF", theme::magenta()) } else { (mode_label, mode_color) };
+    let message = match &diff_status {
+        Some(text) => Some((theme::muted(), text.clone())),
+        None => message,
+    };
     let command_line = match current_mode {
         Mode::Command => Some(format!(":{}", current_cmd)),
         Mode::Search { .. } => Some(current_cmd.clone()),
         _ => None,
     };
 
-    element! {
-    View(width: vw.unwrap_or(100), height: vh.unwrap_or(100), flex_direction: FlexDirection::Column, background_color: theme::bg()) {
-        View(flex_grow: 1.0, flex_direction: FlexDirection::Row) {
-            #(tree_open.then(|| {
-                element! {
-                    FileTreePanel(
-                        visible: visible_tree,
-                        selected: tree_selected.get(),
-                        width: TREE_WIDTH,
-                        current_file: Some(current_file_for_tree.clone()),
-                        search_query: tree_search_text.clone(),
-                        is_searching: tree_is_searching,
-                        focused: explorer_focused,
-                        height: content_vh.unwrap_or(24),
-                    )
-                }
-                .into_any()
-            }))
+    // The diff view replaces the document while open; the document (and its
+    // terminal graphics) unmounts meanwhile so no image shows through.
+    let main_pane = match diff_pane {
+        Some(pane) => pane,
+        None => element! {
             View(flex_grow: 1.0) {
                 ScrollView(
                     handle: Some(scroll_handle),
@@ -830,6 +945,29 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     }
                 }
             }
+        }
+        .into_any(),
+    };
+
+    element! {
+    View(width: vw.unwrap_or(100), height: vh.unwrap_or(100), flex_direction: FlexDirection::Column, background_color: theme::bg()) {
+        View(flex_grow: 1.0, flex_direction: FlexDirection::Row) {
+            #(tree_open.then(|| {
+                element! {
+                    FileTreePanel(
+                        visible: visible_tree,
+                        selected: tree_selected.get(),
+                        width: TREE_WIDTH,
+                        current_file: Some(current_file_for_tree.clone()),
+                        search_query: tree_search_text.clone(),
+                        is_searching: tree_is_searching,
+                        focused: explorer_focused,
+                        height: content_vh.unwrap_or(24),
+                    )
+                }
+                .into_any()
+            }))
+            #(Some(main_pane))
         }
         // Single status line: mode · file · message ……… progress · position · help
         View(width: 100pct, height: 1, background_color: theme::status_bg(), flex_direction: FlexDirection::Row) {
@@ -892,6 +1030,51 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             HelpOverlay(width: vw.unwrap_or(100), height: vh.unwrap_or(30))
         }.into_any()))
     }
+    }
+}
+
+/// Opens the diff view on one of the `Space d` comparisons.
+fn open_diff(
+    diff: &mut Ref<Option<DiffState>>,
+    file: &std::path::Path,
+    buffer: Option<String>,
+    preset: DiffPreset,
+    editor_state: &mut Ref<Option<EditorState>>,
+) {
+    if file.is_dir() || file.as_os_str().is_empty() {
+        if let Some(s) = editor_state.write().as_mut() {
+            s.message = "E: Open a file to compare its versions".into();
+        }
+        return;
+    }
+    let head = || Side::Rev { rev: "HEAD".into(), path: None };
+    let (a, b) = match preset {
+        DiffPreset::Default | DiffPreset::PickFrom | DiffPreset::OtherFile => DiffState::default_sides(file, buffer.is_some()),
+        DiffPreset::Unsaved => (Side::Worktree, Side::Buffer),
+        DiffPreset::Unstaged => (Side::Index, Side::Worktree),
+        DiffPreset::Staged => (head(), Side::Index),
+        DiffPreset::SinceCommit => (head(), Side::Worktree),
+    };
+    let mut state = DiffState::new(file, buffer, a, b);
+    match preset {
+        DiffPreset::PickFrom => state.open_picker(Pick::From, ""),
+        DiffPreset::OtherFile => state.open_picker(Pick::From, "file:"),
+        _ => {}
+    }
+    *diff.write() = Some(state);
+}
+
+/// The sides `:diff [old] [new]` asks for: no argument opens the default
+/// comparison, one compares it with the editor text.
+fn command_sides(file: &std::path::Path, sides: &(Option<String>, Option<String>)) -> Result<(Side, Side), String> {
+    if file.is_dir() || file.as_os_str().is_empty() {
+        return Err("E: Open a file to compare its versions".into());
+    }
+    let parse = |spec: &str| Side::resolve(spec, file).ok_or_else(|| format!("E: Not a version to compare: {spec}"));
+    match sides {
+        (None, _) => Ok(DiffState::default_sides(file, true)),
+        (Some(a), None) => Ok((parse(a)?, Side::Buffer)),
+        (Some(a), Some(b)) => Ok((parse(a)?, parse(b)?)),
     }
 }
 

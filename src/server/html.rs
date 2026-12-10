@@ -30,6 +30,9 @@ pub fn icon(name: &str) -> &'static str {
         "keyboard" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>"#,
         "binary" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 12v6M9 15l3 3 3-3"/></svg>"#,
         "download" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>"#,
+        "diff" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v14M5 10h14M5 21h14"/></svg>"#,
+        "swap" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16"/></svg>"#,
+        "changes" => r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5V15a3 3 0 0 0 3 3h6.5M18 15.5V9a3 3 0 0 0-3-3H8.5"/></svg>"#,
         _ => "",
     }
 }
@@ -115,7 +118,7 @@ pub fn build_page_html(
     <p class="tree-empty" hidden>No matching files</p>
   </nav>
   <div class="sidebar-foot">
-    <span>rivas</span>
+    <a class="linklike" href="/changes" title="Files changed in git">{changes}Changes</a>
     <button class="linklike" data-action="shortcuts">{keyboard}Shortcuts <kbd>?</kbd></button>
   </div>
 </aside>
@@ -137,6 +140,7 @@ pub fn build_page_html(
         </div>
       </div>
       <button class="btn icon-only hide-narrow" data-action="copy" aria-label="Copy source" title="Copy source (c)">{copy}</button>
+      <button class="btn" id="diff-btn" data-action="diff" aria-pressed="false" title="Compare versions (d)">{diff}<span class="label">Diff</span></button>
       <button class="btn" id="source-btn" data-action="source" aria-pressed="false" title="View source (r)">{code}<span class="label">Source</span></button>
       <button class="btn outline" id="edit-btn" data-action="edit" aria-pressed="false" title="Edit (e)">{edit}<span class="label">Edit</span></button>
     </div>
@@ -175,6 +179,10 @@ pub fn build_page_html(
     <dt><kbd>r</kbd></dt><dd>View Markdown source</dd>
     <dt><kbd>c</kbd></dt><dd>Copy source</dd>
     <dt><kbd>x</kbd></dt><dd>Export as HTML or PDF</dd>
+    <dt><kbd>d</kbd></dt><dd>Compare versions of this file (diff)</dd>
+    <dt><kbd>s</kbd> <kbd>v</kbd></dt><dd>In a diff: swap sides / unified ⇄ split</dd>
+    <dt><kbd>]</kbd> <kbd>[</kbd></dt><dd>In a diff: next / previous change</dd>
+    <dt><kbd>g</kbd></dt><dd>Changed files (git)</dd>
     <dt><kbd>t</kbd></dt><dd>Toggle light / dark</dd>
     <dt><kbd>?</kbd></dt><dd>This list</dd>
   </dl>
@@ -201,6 +209,8 @@ pub fn build_page_html(
         check = i("check"),
         info = i("info"),
         download = i("download"),
+        diff = i("diff"),
+        changes = i("changes"),
     )
 }
 
