@@ -42,6 +42,8 @@ pub enum LeaderAction {
     ShrinkGraphics,
     /// Show the full keyboard reference.
     Keymaps,
+    /// Show or hide hidden (dot) files in the explorer.
+    ToggleHidden,
     /// Open the diff view on a preset comparison.
     Diff(DiffPreset),
 }
@@ -113,6 +115,7 @@ const DIFF: &[LeaderEntry] = &[
 const UI: &[LeaderEntry] = &[
     LeaderEntry { key: 't', label: "Next theme", kind: Action(A::NextTheme) },
     LeaderEntry { key: 'm', label: "Toggle math mode", kind: Action(A::ToggleMath) },
+    LeaderEntry { key: 'h', label: "Show / hide hidden files", kind: Action(A::ToggleHidden) },
     LeaderEntry { key: '+', label: "Larger graphics", kind: Action(A::GrowGraphics) },
     LeaderEntry { key: '-', label: "Smaller graphics", kind: Action(A::ShrinkGraphics) },
 ];

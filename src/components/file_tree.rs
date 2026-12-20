@@ -1,6 +1,21 @@
 use crate::theme;
 use iocraft::prelude::*;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the explorer lists dotfiles and dot-folders.
+static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether hidden (dot) entries are listed.
+pub fn show_hidden() -> bool {
+    SHOW_HIDDEN.load(Ordering::Relaxed)
+}
+
+/// Flips whether hidden (dot) entries are listed; returns the new setting.
+pub fn toggle_hidden() -> bool {
+    !SHOW_HIDDEN.fetch_xor(true, Ordering::Relaxed)
+}
 
 /// A node in the sidebar file tree: a file or directory on disk.
 #[derive(Clone, Debug)]
@@ -49,6 +64,27 @@ impl FileNode {
         }
         self.children = fresh;
         self.expanded = true;
+    }
+
+    /// Re-reads this directory and every expanded folder below it, keeping
+    /// which folders are open. Collapsed folders drop their cached children
+    /// so they are listed afresh when next opened.
+    pub fn refresh(&mut self) {
+        if !self.is_dir {
+            return;
+        }
+        let expanded = self.expanded;
+        self.reload_children();
+        self.expanded = expanded;
+        for child in &mut self.children {
+            if child.is_dir {
+                if child.expanded {
+                    child.refresh();
+                } else {
+                    child.children.clear();
+                }
+            }
+        }
     }
 
     /// Depth-first listing of currently *visible* nodes (expanded dirs walk
@@ -131,14 +167,15 @@ fn collect_matches(root: &Path, dir: &Path, q: &str, depth: usize, out: &mut Vec
 }
 
 /// Lists `dir` sorted directories-first then alphabetically, skipping hidden
-/// entries and common build/VCS noise.
+/// entries (unless [`show_hidden`]) and common build/VCS noise.
 fn read_dir_sorted(dir: &Path) -> Option<Vec<FileNode>> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut nodes: Vec<(bool, String, PathBuf)> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
+            // `.git` and `.DS_Store` are never useful to browse.
+            if name.starts_with('.') && (!show_hidden() || matches!(name.as_str(), ".git" | ".DS_Store")) {
                 return None;
             }
             let ft = e.file_type().ok()?;
@@ -178,6 +215,73 @@ fn is_noise_dir(name: &str) -> bool {
     matches!(name, "node_modules" | "target" | "build")
 }
 
+/// What git says about one entry of the tree, for the markers shown while
+/// the diff view is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Modified,
+    Added,
+    Untracked,
+    Deleted,
+    Renamed,
+    /// A folder with changes somewhere inside.
+    Folder,
+}
+
+impl Mark {
+    fn glyph(self) -> &'static str {
+        match self {
+            Mark::Modified => "M",
+            Mark::Added => "A",
+            Mark::Untracked => "U",
+            Mark::Deleted => "D",
+            Mark::Renamed => "R",
+            Mark::Folder => "•",
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Mark::Modified | Mark::Folder => theme::yellow(),
+            Mark::Added | Mark::Untracked => theme::green(),
+            Mark::Deleted => theme::red(),
+            Mark::Renamed => theme::cyan(),
+        }
+    }
+}
+
+/// Git change markers for everything under `root`, keyed by absolute path:
+/// changed files get their status, and every folder between them and `root`
+/// gets [`Mark::Folder`]. Empty outside a repository.
+pub fn change_marks(root: &Path) -> HashMap<PathBuf, Mark> {
+    let mut marks = HashMap::new();
+    let Ok(changes) = crate::diff::changes(root) else {
+        return marks;
+    };
+    for change in changes {
+        // The working-tree letter wins: it is what the file looks like now.
+        let letter = if change.unstaged != ' ' { change.unstaged } else { change.staged };
+        let mark = match letter {
+            '?' => Mark::Untracked,
+            'A' => Mark::Added,
+            'D' => Mark::Deleted,
+            'R' | 'C' => Mark::Renamed,
+            _ => Mark::Modified,
+        };
+        let path = root.join(&change.rel);
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            if !d.starts_with(root) || d == root {
+                break;
+            }
+            marks.insert(d.to_path_buf(), Mark::Folder);
+            dir = d.parent();
+        }
+        marks.insert(path, mark);
+    }
+    marks
+}
+
 /// Properties for the [`FileTreePanel`] component.
 #[derive(Default, Props)]
 pub struct FileTreePanelProps {
@@ -197,6 +301,8 @@ pub struct FileTreePanelProps {
     pub height: u32,
     /// Whether the explorer has keyboard focus (vs. the document).
     pub focused: bool,
+    /// Git change markers by path (filled while the diff view is open).
+    pub marks: HashMap<PathBuf, Mark>,
 }
 
 /// Collapsible left-side file explorer: folder tree with ▸/▾ indicators and a
@@ -229,8 +335,9 @@ pub fn FileTreePanel(props: &FileTreePanelProps) -> impl Into<AnyElement<'static
     } else if !props.search_query.is_empty() {
         vec![("esc".into(), "clear".into()), ("↵".into(), "open".into()), ("\\".into(), "hide".into())]
     } else {
-        vec![("↵".into(), "open".into()), ("/".into(), "filter".into()), ("esc".into(), "back".into())]
+        vec![("↵".into(), "open".into()), ("/".into(), "filter".into()), (".".into(), "hidden".into())]
     };
+    let hidden_shown = show_hidden();
 
     element! {
         View(
@@ -256,12 +363,17 @@ pub fn FileTreePanel(props: &FileTreePanelProps) -> impl Into<AnyElement<'static
                     }.into_any()
                 } else {
                     element! {
-                        Text(
-                            content: root_name.to_uppercase(),
-                            color: if props.focused { theme::blue() } else { theme::muted() },
-                            weight: Weight::Bold,
-                            wrap: TextWrap::NoWrap,
-                        )
+                        View(flex_direction: FlexDirection::Row, overflow: Overflow::Hidden) {
+                            Text(
+                                content: root_name.to_uppercase(),
+                                color: if props.focused { theme::blue() } else { theme::muted() },
+                                weight: Weight::Bold,
+                                wrap: TextWrap::NoWrap,
+                            )
+                            #(hidden_shown.then(|| element! {
+                                Text(content: " · hidden shown", color: theme::comment(), wrap: TextWrap::NoWrap)
+                            }.into_any()))
+                        }
                     }.into_any()
                 })
             }
@@ -285,15 +397,18 @@ pub fn FileTreePanel(props: &FileTreePanelProps) -> impl Into<AnyElement<'static
                         crate::filetype::kind_of(Path::new(&node.name)),
                         crate::filetype::FileKind::Markdown | crate::filetype::FileKind::Text
                     );
+                    let mark = props.marks.get(&node.path).copied();
                     let color = if is_current {
                         theme::blue()
+                    } else if let Some(m) = mark.filter(|m| *m != Mark::Folder) {
+                        m.color()
                     } else if node.is_dir || is_text {
                         theme::fg()
                     } else {
                         theme::comment()
                     };
                     // Truncate long names with an ellipsis instead of wrapping.
-                    let budget = inner.saturating_sub(indent.len() + 2 + 1);
+                    let budget = inner.saturating_sub(indent.len() + 2 + 1 + if mark.is_some() { 2 } else { 0 });
                     let name = if node.name.width() > budget && budget > 1 {
                         let mut out = String::new();
                         for ch in node.name.chars() {
@@ -318,6 +433,11 @@ pub fn FileTreePanel(props: &FileTreePanelProps) -> impl Into<AnyElement<'static
                                 weight: if node.is_dir || is_current { Weight::Bold } else { Weight::Normal },
                                 wrap: TextWrap::NoWrap,
                             )
+                            #(mark.map(|m| element! {
+                                View(flex_grow: 1.0, justify_content: JustifyContent::End, padding_right: 1) {
+                                    Text(content: m.glyph(), color: m.color(), weight: Weight::Bold)
+                                }
+                            }.into_any()))
                         }
                     }.into_any()
                 }))
@@ -356,4 +476,36 @@ fn depth_of(visible: &[FileNode], idx: usize) -> usize {
         .count()
         .saturating_sub(root_components)
         .saturating_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_changed_files_and_their_folders() {
+        let dir = std::env::temp_dir().join(format!("rivas_marks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs/deep")).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("kept.md"), "a\n").unwrap();
+        std::fs::write(dir.join("docs/deep/note.md"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        std::fs::write(dir.join("docs/deep/note.md"), "b\n").unwrap();
+        std::fs::write(dir.join("new.md"), "n\n").unwrap();
+
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let marks = change_marks(&root);
+        assert_eq!(marks.get(&root.join("docs/deep/note.md")), Some(&Mark::Modified));
+        assert_eq!(marks.get(&root.join("new.md")), Some(&Mark::Untracked));
+        assert_eq!(marks.get(&root.join("docs")), Some(&Mark::Folder));
+        assert_eq!(marks.get(&root.join("docs/deep")), Some(&Mark::Folder));
+        assert_eq!(marks.get(&root.join("kept.md")), None);
+        assert_eq!(marks.get(&root), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

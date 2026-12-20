@@ -37,6 +37,7 @@ const SECTIONS: &[Section] = &[
             ("Space", "menu of all actions"),
             ("\\", "explorer show / focus"),
             ("^h  ^l", "focus explorer / doc"),
+            (".", "explorer: hidden files"),
             ("^p", "find file"),
             (":w", "save"),
             (":q  :wq", "quit / save and quit"),

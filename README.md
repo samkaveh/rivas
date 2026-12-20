@@ -130,7 +130,7 @@ group; `Backspace` goes back a level and `Esc` closes the menu.
 | `Space w` | Save |
 | `Space f …` | File: `f` find, `e` explorer, `w` save, `b` open in browser, `x h` / `x p` export HTML / PDF |
 | `Space d …` | Diff: `d` HEAD → editor, `u` unsaved edits, `w` not staged, `s` staged, `h` HEAD → working tree, `r` a revision…, `f` another file… |
-| `Space u …` | UI: `t` next theme, `m` math mode, `+` / `-` graphics size |
+| `Space u …` | UI: `t` next theme, `m` math mode, `h` show / hide hidden files, `+` / `-` graphics size |
 | `Space q …` | Quit: `q` quit, `w` save and quit, `!` quit without saving |
 | `Space ?` | Full keyboard reference (also `F1` or `:help`) |
 
@@ -144,7 +144,11 @@ explorer has focus.
 - `Ctrl-h` / `Ctrl-l` move focus to the explorer / document; `Tab` switches.
 - In the explorer: `j`/`k` move, `l` or `Enter` opens (focus returns to the
   document), `h` collapses or jumps to the parent, `/` filters the whole
-  workspace, `Esc` goes back to the document, `q` closes the explorer.
+  workspace, `.` shows or hides hidden (dot) files, `Esc` goes back to the
+  document, `q` closes the explorer.
+- While the diff view is open, the explorer marks files git reports as
+  changed (`M` modified, `A` added, `U` untracked, `D` deleted, `R` renamed)
+  and puts a `•` on folders with changes inside.
 - Pressing `\` again from the document refocuses the explorer; from the
   explorer it hides it.
 
