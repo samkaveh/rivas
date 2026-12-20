@@ -281,6 +281,26 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     // Workspace search results are cached per query: walking the disk on
     // every repaint would make typing in the filter sluggish.
     let search_cache = hooks.use_ref(|| (String::new(), Vec::<FileNode>::new()));
+    // Git change markers for the explorer while the diff view is open,
+    // re-read at most every couple of seconds (`git status` per repaint
+    // would be wasteful).
+    let marks_cache = hooks.use_ref(|| (None::<std::time::Instant>, std::collections::HashMap::new()));
+    let tree_marks = if show_tree.get() && diff.read().is_some() {
+        let stale = marks_cache.read().0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2));
+        if stale {
+            let root = tree_root.read().as_ref().map(|r| r.path.clone());
+            let marks = root.map(|r| crate::components::file_tree::change_marks(&r)).unwrap_or_default();
+            let mut cache = marks_cache.clone();
+            cache.set((Some(std::time::Instant::now()), marks));
+        }
+        marks_cache.read().1.clone()
+    } else {
+        if marks_cache.read().0.is_some() {
+            let mut cache = marks_cache.clone();
+            cache.set((None, Default::default()));
+        }
+        Default::default()
+    };
     let search_query = tree_search.read().clone();
     let visible_tree: Vec<FileNode> = if show_tree.get() {
         let guard = tree_root.read();
@@ -360,7 +380,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         let on_app_action = props.on_app_action.clone();
         // Tree paths are canonical; match the open file the same way.
         let current_file = std::fs::canonicalize(&props.file_path).unwrap_or_else(|_| props.file_path.clone());
-        let search_cache = search_cache.clone();
+        let mut search_cache = search_cache.clone();
         let on_open_file = on_open_file.clone();
         // Tree root = the workspace or directory rivas was launched from.
         let tree_base_dir = props
@@ -383,6 +403,13 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             }
 
             let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+            // While the command line, a search or Insert mode is active the
+            // document takes every key, even if the explorer had focus when
+            // `:` was pressed.
+            let editor_typing = editor_state
+                .read()
+                .as_ref()
+                .is_some_and(|s| matches!(s.mode, Mode::Insert | Mode::Command | Mode::Search { .. }));
 
             // ── Help overlay ───────────────────────────────────────────────
             // While open it swallows every key; Esc / q / F1 / Enter close it.
@@ -404,7 +431,8 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             // the explorer, so other files can be picked without leaving it.
             let picking = diff.read().as_ref().is_some_and(|d| d.picker.is_some());
             let for_app = !picking
-                && ((show_tree.get() && tree_focus.get())
+                && (editor_typing
+                    || (show_tree.get() && tree_focus.get())
                     || matches!(code, KeyCode::Char(' ') | KeyCode::Char('\\'))
                     || (show_tree.get()
                         && (code == KeyCode::Tab || (ctrl && code == KeyCode::Char('h')))));
@@ -484,9 +512,9 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     && s.count_buf.is_empty()
             }) && !pending_g.get();
             let tree_open = show_tree.get();
-            let tree_has_focus = tree_open && tree_focus.get();
+            let tree_has_focus = tree_open && tree_focus.get() && !editor_typing;
 
-            if action.is_none() && !ctrl && !tree_searching.get() {
+            if action.is_none() && !ctrl && !tree_searching.get() && !editor_typing {
                 if code == KeyCode::Char(' ') && (editor_idle || tree_has_focus) {
                     leader.set(Some(Vec::new()));
                     tick.set(tick.get().wrapping_add(1));
@@ -502,7 +530,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             // Ctrl-h / Ctrl-l move left / right like window navigation in
             // Vim; Tab flips between the two. Many terminals send Ctrl-h as
             // Backspace, so Backspace in an idle document also moves left.
-            if action.is_none() && tree_open && !tree_searching.get() {
+            if action.is_none() && tree_open && !tree_searching.get() && !editor_typing {
                 let to_tree = !tree_has_focus
                     && ((ctrl && code == KeyCode::Char('h'))
                         || (editor_idle && matches!(code, KeyCode::Tab | KeyCode::Backspace)));
@@ -553,6 +581,13 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                             tree_searching.set(false);
                         } else {
                             tree_focus.set(true);
+                        }
+                    }
+                    LeaderAction::ToggleHidden => {
+                        toggle_hidden_files(&mut tree_root, &mut tree_selected, &tree_search, &mut search_cache);
+                        let shown = crate::components::file_tree::show_hidden();
+                        if let Some(s) = editor_state.write().as_mut() {
+                            s.message = if shown { "Showing hidden files" } else { "Hiding hidden files" }.into();
                         }
                     }
                     LeaderAction::FindFile | LeaderAction::NextTheme => {
@@ -713,6 +748,10 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                         } else {
                             tree_focus.set(false);
                         }
+                    }
+                    // `.` shows or hides dotfiles, like many file managers.
+                    KeyCode::Char('.') => {
+                        toggle_hidden_files(&mut tree_root, &mut tree_selected, &tree_search, &mut search_cache);
                     }
                     KeyCode::Char('q') => {
                         show_tree.set(false);
@@ -969,6 +1008,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                         is_searching: tree_is_searching,
                         focused: explorer_focused,
                         height: content_vh.unwrap_or(24),
+                        marks: tree_marks,
                     )
                 }
                 .into_any()
@@ -1094,6 +1134,34 @@ fn adjust_graphics(delta: f32) {
             scale: crate::output::capabilities::graphics_scale(),
         });
     }
+}
+
+/// Shows or hides dotfiles in the explorer, re-reading the tree and keeping
+/// the selection on the same entry when it is still listed.
+fn toggle_hidden_files(
+    tree_root: &mut Ref<Option<FileNode>>,
+    tree_selected: &mut State<usize>,
+    tree_search: &State<String>,
+    search_cache: &mut Ref<(String, Vec<FileNode>)>,
+) {
+    let query = tree_search.read().clone();
+    let before = tree_root
+        .read()
+        .as_ref()
+        .and_then(|root| cached_tree_rows(root, &query, search_cache.clone()).get(tree_selected.get()).map(|n| n.path.clone()));
+    crate::components::file_tree::toggle_hidden();
+    // Filter results were listed under the old setting.
+    search_cache.set((String::new(), Vec::new()));
+    if let Some(root) = tree_root.write().as_mut() {
+        root.refresh();
+    }
+    let rows = tree_root
+        .read()
+        .as_ref()
+        .map(|root| cached_tree_rows(root, &query, search_cache.clone()))
+        .unwrap_or_default();
+    let at = before.and_then(|p| rows.iter().position(|n| n.path == p)).unwrap_or(0);
+    tree_selected.set(at);
 }
 
 /// [`tree_rows`] with the workspace-search result memoized per query.
