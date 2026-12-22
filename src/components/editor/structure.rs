@@ -30,8 +30,11 @@ impl EditorState {
         let mut cache = self.structure.cache.lock().ok()?;
         match cache.as_ref() {
             Some((t, name, outline)) if Arc::ptr_eq(t, &text) && *name == self.filename => Some(outline.clone()),
-            _ => {
-                let outline = Arc::new(Outline::parse(&text, path)?);
+            cached => {
+                let outline = Arc::new(match cached {
+                    Some((old, name, outline)) if *name == self.filename => outline.update(old, &text, path)?,
+                    _ => Outline::parse(&text, path)?,
+                });
                 *cache = Some((text, self.filename.clone(), outline.clone()));
                 Some(outline)
             }

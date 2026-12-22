@@ -75,10 +75,15 @@ fn line_ranges(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// Length of the common prefix and (not overlapping) suffix of two texts.
-fn common_ends(a: &[u8], b: &[u8]) -> (usize, usize) {
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+pub fn common_ends(a: &[u8], b: &[u8]) -> (usize, usize) {
+    // Whole blocks first: comparing slices is much faster than bytes.
+    const N: usize = 256;
+    let blocks = a.chunks_exact(N).zip(b.chunks_exact(N)).take_while(|(x, y)| x == y).count() * N;
+    let prefix = blocks + a[blocks..].iter().zip(&b[blocks..]).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[prefix..], &b[prefix..]);
-    let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let blocks = a.rchunks_exact(N).zip(b.rchunks_exact(N)).take_while(|(x, y)| x == y).count() * N;
+    let (a, b) = (&a[..a.len() - blocks], &b[..b.len() - blocks]);
+    let suffix = blocks + a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
     (prefix, suffix)
 }
 

@@ -170,6 +170,12 @@ enum Cmd {
         key: String,
         result: Result<LoadedData, String>,
     },
+    /// The rest of an animation whose first frame was already `Loaded`.
+    Frames {
+        key: String,
+        kitty_id: u32,
+        frames: Vec<(Arc<String>, u32)>,
+    },
     Place {
         key: String,
         rect: GfxRect,
@@ -306,7 +312,9 @@ fn source_crop(
     (0, src_y_px as u32, crop_w as u32, crop_h as u32)
 }
 
-fn load(source: GfxSource) -> Result<LoadedData, String> {
+/// Produces the pixels for `source`. For an animation, `preview` gets the first
+/// frame as soon as it is ready.
+fn load(source: GfxSource, preview: &mut dyn FnMut(LoadedData)) -> Result<LoadedData, String> {
     match source {
         GfxSource::Image {
             url,
@@ -315,8 +323,21 @@ fn load(source: GfxSource) -> Result<LoadedData, String> {
             max_cols,
             max_rows,
         } => {
-            let data =
-                load_image(&url, base_dir.as_deref(), max_w).map_err(|e| format!("{:#}", e))?;
+            let mut show_first = |first: &ImageData| {
+                if let ImageData::Png(png, w, h) = first {
+                    preview(LoadedData {
+                        data: Arc::new(encode(png)),
+                        frames: Vec::new(),
+                        pixel_w: *w,
+                        pixel_h: *h,
+                        has_animation: false,
+                        max_cols,
+                        max_rows,
+                    });
+                }
+            };
+            let data = load_image(&url, base_dir.as_deref(), max_w, &mut show_first)
+                .map_err(|e| format!("{:#}", e))?;
             let w = data.width();
             let h = data.height();
             let (b64, frames) = match data {
@@ -417,11 +438,15 @@ fn transmit_at(
         sh,
     );
     if has_anim {
-        let fr: Vec<(&str, u32)> = frames.iter().map(|(s, d)| (s.as_str(), *d)).collect();
-        kitty::write_animation_frames_encoded(&mut *buf, id, &fr);
-        kitty::start_animation(&mut *buf, id);
+        send_frames(&mut buf, id, frames);
     }
+}
 
+/// Adds `frames` to a transmitted image and starts playing it.
+fn send_frames(buf: &mut Vec<u8>, id: u32, frames: &[(Arc<String>, u32)]) {
+    let frames: Vec<(&str, u32)> = frames.iter().map(|(s, d)| (s.as_str(), *d)).collect();
+    kitty::write_animation_frames_encoded(buf, id, &frames);
+    kitty::start_animation(buf, id);
 }
 
 fn place_at(id: u32, rect: GfxRect, raster_w: u32, raster_h: u32, full_rows: u32) {
@@ -548,8 +573,19 @@ impl GraphicsManager {
                     drop(reg);
                     let tx = tx.clone();
                     std::thread::spawn(move || {
-                        let result = load(source);
-                        let _ = tx.send(Cmd::Loaded { key, result });
+                        let mut previewed = false;
+                        let result = load(source, &mut |first| {
+                            previewed = true;
+                            let _ = tx.send(Cmd::Loaded { key: key.clone(), result: Ok(first) });
+                        });
+                        let _ = match result {
+                            Ok(LoadedData { frames, .. }) if previewed => {
+                                tx.send(Cmd::Frames { key, kitty_id, frames })
+                            }
+                            // The first frame stays on screen.
+                            Err(_) if previewed => return,
+                            result => tx.send(Cmd::Loaded { key, result }),
+                        };
                     });
                 }
                 Cmd::Loaded { key, result } => {
@@ -619,6 +655,13 @@ impl GraphicsManager {
                     // place the now-cached image at the target position.
                     if visible {
                         place_at(kitty_id, rect, raster_w, raster_h, cell_rows);
+                    }
+                }
+                Cmd::Frames { key, kitty_id, frames } => {
+                    // Skip it when the graphic is gone, or was loaded anew.
+                    let current = registry.lock().unwrap().get(&key).map(|e| e.kitty_id);
+                    if current == Some(kitty_id) {
+                        send_frames(&mut PENDING_OUTPUT.lock().unwrap(), kitty_id, &frames);
                     }
                 }
                 Cmd::Place { key, rect } => {

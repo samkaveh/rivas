@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use super::model::*;
+use super::source::common_ends;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// Parses a Markdown source string into a [`Document`].
@@ -19,6 +20,82 @@ pub fn parse_markdown(source: &str) -> Document {
     let mut pos = 0;
     let blocks = parse_blocks(&events, &mut pos);
     Document { blocks }
+}
+
+/// Updates `blocks`, the parsed form of `old`, to that of `new` by parsing only
+/// around the change. The blocks above it stay, and parsing stops at the first
+/// block below it that starts where a block started before: at such a point
+/// nothing above is open any more, and the text below is the same.
+pub fn update_markdown(blocks: &mut Vec<Block>, old: &str, new: &str) {
+    // Link and footnote definitions change text anywhere in the document.
+    if blocks.len() < 8 || old.contains("]:") || new.contains("]:") {
+        *blocks = parse_markdown(new).blocks;
+        return;
+    }
+    let (prefix, suffix) = common_ends(old.as_bytes(), new.as_bytes());
+    let line_start = |text: &str, at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let starts: Vec<usize> = blocks.iter().map(|b| line_start(old, b.span().0)).collect();
+    // An edit can join its block to the one before, but reaches no further up.
+    let first = starts.partition_point(|&s| s <= prefix).saturating_sub(2);
+    let from = if first == 0 { 0 } else { starts[first] };
+    // Old blocks starting on a line that is entirely below the change.
+    let below = starts.partition_point(|&s| s <= old.len() - suffix);
+    let moved = |at: usize| at + new.len() - old.len();
+
+    let mut ahead = 4;
+    let (mut parsed, keep) = loop {
+        let end = starts.get(below + ahead).map_or(new.len(), |&s| moved(s));
+        let mut parsed = parse_markdown(&new[from..end]).blocks;
+        for block in &mut parsed {
+            shift(block, from, 0);
+        }
+        // Skip the last block found: the cut may have changed where it starts.
+        let resumed = parsed.iter().enumerate().rev().skip(1).rev().find_map(|(i, block)| {
+            let at = block.span().0;
+            let k = below + blocks[below..].partition_point(|b| moved(b.span().0) < at);
+            blocks.get(k).filter(|b| moved(b.span().0) == at).map(|_| (i, k))
+        });
+        match resumed {
+            Some((i, k)) => {
+                parsed.truncate(i);
+                break (parsed, k);
+            }
+            None if end == new.len() => break (parsed, blocks.len()),
+            None => ahead *= 4,
+        }
+    };
+    for block in &mut blocks[keep..] {
+        shift(block, new.len(), old.len());
+    }
+    blocks.splice(first..keep, parsed.drain(..));
+}
+
+/// Moves the source positions of a block by `add - sub` bytes.
+fn shift(block: &mut Block, add: usize, sub: usize) {
+    let moved = |span: &mut (usize, usize)| *span = (span.0 + add - sub, span.1 + add - sub);
+    match block {
+        Block::Quote { children, span } | Block::FootnoteDefinition { children, span, .. } => {
+            moved(span);
+            children.iter_mut().for_each(|b| shift(b, add, sub));
+        }
+        Block::List { items, span, .. } => {
+            moved(span);
+            for item in items {
+                moved(&mut item.span);
+                item.content.iter_mut().for_each(|b| shift(b, add, sub));
+            }
+        }
+        Block::Heading { span, .. }
+        | Block::Paragraph { span, .. }
+        | Block::Code { span, .. }
+        | Block::Mermaid { span, .. }
+        | Block::Math { span, .. }
+        | Block::Table { span, .. }
+        | Block::ThematicBreak { span }
+        | Block::Image { span, .. }
+        | Block::Html { span, .. }
+        | Block::Source { span, .. } => moved(span),
+    }
 }
 
 /// If a list of inlines contains exactly one Image or display-Math element,
@@ -1068,6 +1145,59 @@ fn collect_text_with_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After any edit, updating must give what parsing the whole text gives.
+    #[test]
+    fn updated_blocks_equal_a_full_parse() {
+        let mut seed = 5usize;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let pieces = [
+            "# Title\n", "plain **bold** text\nsecond line\n", "- a\n- b\n  - c\n\n  more\n", "1. one\n2. two\n",
+            "```rust\nfn a() {}\n\n```\n", "~~~\ncode\n~~~\n", "> quote\n> - x\n", "| a | b |\n|---|---|\n| 1 | 2 |\n",
+            "    indented\n\n    code\n", "<div>\nhtml\n</div>\n", "<!-- note\n\nend -->\n", "$$\nx^2\n$$\n", "---\n",
+            "![pic](a.png)\n", "Setext\n===\n", "  indented é paragraph\n", "* star\n\n* loose\n", "```mermaid\nA-->B\n```\n",
+        ];
+        let edits = [
+            "\n", "\n\n", "```\n", "`", "- ", "  ", "    ", "> ", "#", "===\n", "---\n", "|", "<!--", "-->", "<div>\n", "$$", "é", "x",
+            "[r]: http://x.y\n", "[r]", "*", "\t", "\r\n", "<script>\n", "~~~\n", "1. ",
+        ];
+        for _ in 0..60 {
+            let mut text = String::new();
+            for _ in 0..40 {
+                text += pieces[random(pieces.len())];
+                text += ["\n", "\n", "\n\n", ""][random(4)];
+            }
+            let mut blocks = parse_markdown(&text).blocks;
+            for _ in 0..60 {
+                let old = text.clone();
+                let at = text.floor_char_boundary(random(text.len() + 1));
+                match random(3) {
+                    0 => {
+                        let end = text.floor_char_boundary((at + 1 + random(30)).min(text.len()));
+                        text.replace_range(at..end, "");
+                    }
+                    1 => {
+                        let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                        text.insert_str(line, edits[random(edits.len())]);
+                    }
+                    _ => text.insert_str(at, edits[random(edits.len())]),
+                }
+                update_markdown(&mut blocks, &old, &text);
+                let full = parse_markdown(&text).blocks;
+                if format!("{blocks:?}") != format!("{full:?}") {
+                    let i = (0..).find(|&i| format!("{:?}", blocks.get(i)) != format!("{:?}", full.get(i))).unwrap();
+                    let (p, s) = common_ends(old.as_bytes(), text.as_bytes());
+                    panic!("block {i} differs: {:?}\nexpected {:?}\nedit {:?} -> {:?} at {p}\naround {:?}",
+                        blocks.get(i), full.get(i), &old.as_bytes()[p..old.len() - s].escape_ascii().to_string(),
+                        &text.as_bytes()[p..text.len() - s].escape_ascii().to_string(),
+                        String::from_utf8_lossy(&text.as_bytes()[p.saturating_sub(150)..(p + 150).min(text.len())]));
+                }
+            }
+        }
+    }
 
     #[test]
     fn heading() {

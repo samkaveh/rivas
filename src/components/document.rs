@@ -17,7 +17,7 @@ use crate::components::scroll::{
     ScrollDelta, ScrollIntent, Viewport, intent_from_key, scroll_delta,
 };
 use crate::document::model::Block;
-use crate::document::parser::parse_markdown;
+use crate::document::parser::{parse_markdown, update_markdown};
 use crate::document::source::{CHUNK_LINES, with_highlighter};
 use crate::theme;
 
@@ -178,7 +178,13 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             .filter(|(text, _)| Arc::ptr_eq(text, &current_content))
             .map(|(_, blocks)| blocks.clone());
         cached.unwrap_or_else(|| {
-            let blocks = Arc::new(parse_markdown(&current_content).blocks);
+            let blocks = match parsed.write().take() {
+                Some((old, mut blocks)) => {
+                    update_markdown(Arc::make_mut(&mut blocks), &old, &current_content);
+                    blocks
+                }
+                None => Arc::new(parse_markdown(&current_content).blocks),
+            };
             parsed.set(Some((current_content.clone(), blocks.clone())));
             blocks
         })

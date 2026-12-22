@@ -6,7 +6,9 @@
 
 use std::path::Path;
 
-use tree_sitter::{Language, Node, Parser};
+use crate::document::source::common_ends;
+
+use tree_sitter::{InputEdit, Language, Node, Parser, Point, Tree};
 
 /// What kind of construct a [`Scope`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,8 @@ impl Scope {
 pub struct Outline {
     /// All scopes.
     pub scopes: Vec<Scope>,
+    /// The parse tree, to update instead of starting over after an edit.
+    tree: Option<Tree>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,10 +81,38 @@ impl Outline {
     /// Parses `text`, or returns `None` for unsupported languages. Syntax
     /// errors still yield the scopes that could be recognized.
     pub fn parse(text: &str, path: &Path) -> Option<Outline> {
+        Self::parse_with(text, path, None)
+    }
+
+    /// The outline of `text`, given that `self` is the outline of `old` in the
+    /// same language: only the part around the change is parsed again.
+    pub fn update(&self, old: &str, text: &str, path: &Path) -> Option<Outline> {
+        let tree = self.tree.clone().map(|mut tree| {
+            let (prefix, suffix) = common_ends(old.as_bytes(), text.as_bytes());
+            let point = |text: &str, at: usize| {
+                let before = &text.as_bytes()[..at];
+                let line = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                Point::new(before.iter().filter(|&&b| b == b'\n').count(), at - line)
+            };
+            let (old_end, new_end) = (old.len() - suffix, text.len() - suffix);
+            tree.edit(&InputEdit {
+                start_byte: prefix,
+                old_end_byte: old_end,
+                new_end_byte: new_end,
+                start_position: point(old, prefix),
+                old_end_position: point(old, old_end),
+                new_end_position: point(text, new_end),
+            });
+            tree
+        });
+        Self::parse_with(text, path, tree)
+    }
+
+    fn parse_with(text: &str, path: &Path, old: Option<Tree>) -> Option<Outline> {
         let (lang, grammar) = lang_of(path)?;
         let mut parser = Parser::new();
         parser.set_language(&grammar).ok()?;
-        let tree = parser.parse(text, None)?;
+        let tree = parser.parse(text, old.as_ref())?;
 
         let mut scopes = Vec::new();
         // Iterative walk: deeply nested files must not overflow the stack.
@@ -99,7 +131,7 @@ impl Outline {
         }
         scopes.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
         scopes.dedup_by_key(|s| (s.start, s.end));
-        Some(Outline { scopes })
+        Some(Outline { scopes, tree: Some(tree) })
     }
 
     /// The smallest scope containing `row`.
@@ -288,6 +320,34 @@ class Shop:
     fn rows(scope: Option<Scope>) -> (usize, usize) {
         let s = scope.expect("a scope");
         (s.start, s.end)
+    }
+
+    #[test]
+    fn updated_outline_equals_a_fresh_one() {
+        let mut seed = 11usize;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let snippets = ["{", "}", "\n", "é", "if x {\n y();\n}\n", "fn g() {\n\n}\n", "/*", "\"", "    ", "x"];
+        for (source, name) in [(RUST, "a.rs"), (PYTHON, "a.py"), (TYPESCRIPT, "a.ts")] {
+            let path = Path::new(name);
+            let mut text = source.repeat(3);
+            let mut outline = Outline::parse(&text, path).unwrap();
+            for round in 0..200 {
+                let old = text.clone();
+                let at = text.floor_char_boundary(random(text.len() + 1));
+                let end = text.floor_char_boundary((at + random(12)).min(text.len()));
+                if round % 2 == 0 {
+                    text.insert_str(at, snippets[random(snippets.len())]);
+                } else {
+                    // Undo most of the damage, so the code stays recognizable.
+                    text = if round % 6 == 5 { source.repeat(3) } else { [&old[..at], &old[end..]].concat() };
+                }
+                outline = outline.update(&old, &text, path).unwrap();
+                assert_eq!(outline.scopes, Outline::parse(&text, path).unwrap().scopes, "{name} {round}\n{text}");
+            }
+        }
     }
 
     #[test]
