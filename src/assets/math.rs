@@ -11,11 +11,11 @@ use tylax::latex_to_typst;
 use typst::{
     Library, LibraryExt, compile,
     foundations::Bytes,
-    layout::PagedDocument,
     syntax::{FileId, Source},
     text::{Font, FontBook},
     utils::LazyHash,
 };
+use typst_layout::PagedDocument;
 use unicodeit;
 
 static MATH_CACHE: std::sync::LazyLock<AssetCache> = std::sync::LazyLock::new(AssetCache::new);
@@ -873,7 +873,11 @@ pub fn render_math(
 
     let document = compile_typst(&source)?;
 
-    let svg = typst_svg::svg(&document.pages[0]);
+    let page = document
+        .pages()
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("typst produced no page"))?;
+    let svg = typst_svg::svg(page, &typst_svg::SvgOptions::default());
     let result = rasterize_svg_to_png(&svg, max_width)?;
     MATH_CACHE.insert(
         cache_key,
@@ -949,7 +953,7 @@ impl typst::World for MathWorld {
             Ok(self.source.clone())
         } else {
             Err(typst::diag::FileError::NotFound(
-                id.vpath().as_rootless_path().into(),
+                id.vpath().get_without_slash().into(),
             ))
         }
     }
@@ -962,7 +966,7 @@ impl typst::World for MathWorld {
         self.fonts.get(index).cloned()
     }
 
-    fn today(&self, _: Option<i64>) -> Option<typst::foundations::Datetime> {
+    fn today(&self, _: Option<typst::foundations::Duration>) -> Option<typst::foundations::Datetime> {
         None
     }
 }
