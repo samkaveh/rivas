@@ -180,7 +180,7 @@ fn render_item_blocks(
             .into_any(),
             other => element! {
                 BlocksRenderer(
-                    blocks: vec![other.clone()],
+                    blocks: std::sync::Arc::new(vec![other.clone()]),
                     file_path: file_path.clone(),
                     viewport: viewport.clone(),
                     tight: true,

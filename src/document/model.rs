@@ -1,3 +1,7 @@
+/// Highlighted spans of one line of a source file, shared between versions of
+/// the document so an edit only replaces the lines it changes.
+pub type SourceLine = std::sync::Arc<Vec<(String, iocraft::prelude::Color)>>;
+
 /// Block-level elements in a Markdown document.
 ///
 /// Each variant carries a `span: (usize, usize)` recording the byte range
@@ -68,7 +72,7 @@ pub enum Block {
     /// so multi-line strings and comments color correctly across chunks. The
     /// span excludes the chunk's final newline.
     Source {
-        lines: std::sync::Arc<Vec<Vec<(String, iocraft::prelude::Color)>>>,
+        lines: std::sync::Arc<Vec<SourceLine>>,
         span: (usize, usize),
     },
 }

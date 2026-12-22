@@ -60,6 +60,25 @@ impl Buffer {
         self.lines.join("\n")
     }
 
+    /// Whether [`to_text`](Buffer::to_text) would return exactly `text`,
+    /// without building the string.
+    pub fn matches(&self, text: &str) -> bool {
+        let mut rest = text.as_bytes();
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                match rest.strip_prefix(b"\n") {
+                    Some(r) => rest = r,
+                    None => return false,
+                }
+            }
+            match rest.strip_prefix(line.as_bytes()) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        }
+        rest.is_empty()
+    }
+
     /// Returns the number of lines in the buffer.
     pub fn line_count(&self) -> usize {
         self.lines.len()

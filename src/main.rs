@@ -255,7 +255,7 @@ fn main() -> Result<()> {
     }
 
     let current_file_path = Arc::new(Mutex::new(file_path.clone()));
-    let current_content = Arc::new(Mutex::new(content.clone()));
+    let current_content = Arc::new(Mutex::new(Arc::new(content.clone())));
     let action = Arc::new(Mutex::new(AppAction::Quit));
 
     loop {
@@ -279,7 +279,7 @@ fn main() -> Result<()> {
             AppAction::Quit => break,
             AppAction::SearchFile => {
                 file_path = current_file_path.lock().unwrap().clone();
-                content = current_content.lock().unwrap().clone();
+                content = current_content.lock().unwrap().to_string();
                 if let Some(selected) = run_fuzzy_finder() {
                     // Auto-save current file if it exists and content is modified
                     if let Some(ref path) = file_path {
@@ -289,7 +289,7 @@ fn main() -> Result<()> {
                         content = new_content.clone();
                         file_path = Some(selected.clone());
                         *current_file_path.lock().unwrap() = Some(selected);
-                        *current_content.lock().unwrap() = new_content;
+                        *current_content.lock().unwrap() = Arc::new(new_content);
                     }
                 }
             }
@@ -307,7 +307,7 @@ struct AppProps<'a> {
     content: &'a str,
     action: Arc<Mutex<AppAction>>,
     current_file_path: Arc<Mutex<Option<PathBuf>>>,
-    current_content: Arc<Mutex<String>>,
+    current_content: Arc<Mutex<Arc<String>>>,
 }
 
 #[component]
@@ -315,7 +315,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
     let (width, height) = hooks.use_terminal_size();
     let system = hooks.use_context_mut::<SystemContext>();
     let should_exit = hooks.use_state(|| false);
-    let content = hooks.use_state(|| props.content.to_string());
+    let content = hooks.use_state(|| Arc::new(props.content.to_string()));
     let current_path = hooks.use_state(|| props.file_path.clone());
     let path = {
         let p = current_path.read().clone();
@@ -404,7 +404,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
     let on_change = {
         let content = content.clone();
         let shared = props.current_content.clone();
-        hooks.use_async_handler(move |next_content: String| {
+        hooks.use_async_handler(move |next_content: Arc<String>| {
             let mut content = content.clone();
             let shared = shared.clone();
             async move {
@@ -443,6 +443,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
                 match switch_file(&old_path, &path, &buffer) {
                     Ok(text) => {
                         *shared_path.lock().unwrap() = Some(path.clone());
+                        let text = Arc::new(text);
                         *shared_content.lock().unwrap() = text.clone();
                         content.set(text);
                         current_path.set(Some(path.clone()));

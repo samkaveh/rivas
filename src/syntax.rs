@@ -84,11 +84,18 @@ impl Outline {
 
         let mut scopes = Vec::new();
         // Iterative walk: deeply nested files must not overflow the stack.
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
-            collect(lang, node, &mut scopes);
+        // Each node comes with the first line of its decorators, if any:
+        // `Node::parent` searches from the root, too slow to ask every node.
+        let mut stack = vec![(tree.root_node(), None)];
+        while let Some((node, decorated)) = stack.pop() {
+            // Scopes span several lines, so nothing inside one line matters.
+            if node.start_position().row == node.end_position().row {
+                continue;
+            }
+            collect(lang, node, decorated, &mut scopes);
+            let decorated = (node.kind() == "decorated_definition").then(|| node.start_position().row);
             let mut cursor = node.walk();
-            stack.extend(node.children(&mut cursor));
+            stack.extend(node.children(&mut cursor).map(|child| (child, decorated)));
         }
         scopes.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
         scopes.dedup_by_key(|s| (s.start, s.end));
@@ -203,17 +210,14 @@ fn body_of<'a>(node: Node<'a>) -> Option<Node<'a>> {
         })
 }
 
-fn collect(lang: Lang, node: Node, scopes: &mut Vec<Scope>) {
-    // A decorated definition is one scope, decorators included.
-    let (target, start) = match node.parent() {
-        Some(p) if p.kind() == "decorated_definition" => (node, p.start_position().row),
-        _ => (node, node.start_position().row),
-    };
-    let Some(kind) = kind_of(lang, target.kind()) else {
+fn collect(lang: Lang, node: Node, decorated: Option<usize>, scopes: &mut Vec<Scope>) {
+    let Some(kind) = kind_of(lang, node.kind()) else {
         return;
     };
-    let end = last_row(target);
-    let body = body_of(target);
+    // A decorated definition is one scope, decorators included.
+    let start = decorated.unwrap_or(node.start_position().row);
+    let end = last_row(node);
+    let body = body_of(node);
     let mut push = |start: usize, end: usize, kind, inner: Option<(usize, usize)>| {
         if end > start {
             scopes.push(Scope { kind, start, end, inner });
@@ -221,7 +225,7 @@ fn collect(lang: Lang, node: Node, scopes: &mut Vec<Scope>) {
     };
     // A `case` has no braces of its own: its body is everything after the
     // label.
-    let inner = match target.kind() {
+    let inner = match node.kind() {
         "switch_case" | "switch_default" => (end > start).then(|| (start + 1, end)),
         _ => body.and_then(|b| inner_rows(lang, b)),
     };

@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use iocraft::prelude::*;
 
@@ -14,16 +16,16 @@ use crate::components::file_tree::{FileNode, FileTreePanel, tree_rows};
 use crate::components::scroll::{
     ScrollDelta, ScrollIntent, Viewport, intent_from_key, scroll_delta,
 };
-use crate::document::cache::ParseCache;
+use crate::document::model::Block;
 use crate::document::parser::parse_markdown;
-use crate::document::source::parse_source;
+use crate::document::source::{CHUNK_LINES, with_highlighter};
 use crate::theme;
 
 /// Properties for the [`Document`] component.
 #[derive(Default, Props)]
 pub struct DocumentProps {
     /// The Markdown source text to render.
-    pub content: String,
+    pub content: Arc<String>,
     /// File path for resolving relative image/link URLs.
     pub file_path: PathBuf,
     /// Base directory for the workspace / file tree.
@@ -37,7 +39,7 @@ pub struct DocumentProps {
     /// Reference to the cursor byte offset for editor cursor rendering.
     pub cursor_offset: Option<Ref<usize>>,
     /// Callback fired when the buffer content changes (for auto-save, etc.).
-    pub on_change: Handler<String>,
+    pub on_change: Handler<Arc<String>>,
     /// Callback fired when the user requests quit (`:q`, `ZZ`, Ctrl-C).
     pub on_quit: Handler<()>,
     /// Callback fired when a file is selected in the sidebar file tree.
@@ -97,6 +99,15 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     // To trigger re-renders on edit
     let tick = hooks.use_state(|| 0u64);
 
+    // Counts the versions of the content prop, so that noticing a new one does
+    // not take hashing the whole text on every frame.
+    let mut seen_content = hooks.use_ref(|| (0u64, content_prop.clone()));
+    if !Arc::ptr_eq(&seen_content.read().1, &content_prop) {
+        let rev = seen_content.read().0 + 1;
+        seen_content.set((rev, content_prop.clone()));
+    }
+    let content_rev = seen_content.read().0;
+
     // Keep editor state in sync with content prop if it changes externally
     hooks.use_effect(
         {
@@ -110,14 +121,14 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                         s.modified = false;
                     }
                     s.filename = path_str.clone();
-                    if s.buf.to_text() != content {
+                    if !s.buf.matches(&content) {
                         s.buf = Buffer::new(&content);
                         s.structure = Default::default();
                     }
                 }
             }
         },
-        (content_prop.clone(), props.file_path.clone()),
+        (content_rev, props.file_path.clone()),
     );
 
     // Pictures replace the text column; their buffer is empty and read-only.
@@ -127,47 +138,54 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         props.file_path.clone(),
     );
 
-    // Use parse cache to memoize markdown parsing
-    let cache = hooks.use_ref(|| ParseCache::new());
-    // Source files: the highlighted chunks depend on the text, the grammar and
-    // the theme, so they get their own single-entry cache.
-    let source_cache = hooks.use_ref(|| None::<(u64, crate::document::model::Document)>);
-    let current_content = editor_state
-        .read()
-        .as_ref()
-        .map(|s| s.buf.to_text())
-        .unwrap_or_default();
+    let scroll_handle = hooks.use_ref_default::<ScrollViewHandle>();
+    let current_content = editor_state.read().as_ref().map(|s| s.text()).unwrap_or_default();
+    // The parsed Markdown and the text it came from.
+    let mut parsed = hooks.use_ref(|| None::<(Arc<String>, Arc<Vec<Block>>)>);
+    // Source files are highlighted as far down as they are shown; the rest
+    // follows in short slices while nothing else is going on.
+    hooks.use_future(async {
+        loop {
+            let busy = with_highlighter(|h| h.is_pending());
+            smol::Timer::after(Duration::from_millis(if busy { 8 } else { 100 })).await;
+            if busy {
+                with_highlighter(|h| h.advance(usize::MAX, Some(Duration::from_millis(4))));
+            }
+        }
+    });
     let source_token = (props.file_path.is_file() && !crate::filetype::is_markdown(&props.file_path))
         .then(|| crate::filetype::syntect_token(&props.file_path));
-    let doc = if let Some(token) = &source_token {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        current_content.hash(&mut hasher);
-        token.hash(&mut hasher);
-        theme::index().hash(&mut hasher);
-        let key = hasher.finish();
-        let cached = source_cache
+    let blocks = if let Some(token) = &source_token {
+        let shown = {
+            let guard = editor_state.read();
+            let (row, folded) = guard.as_ref().map_or((0, 0), |s| {
+                (s.row, s.structure.folds.iter().map(|(a, b)| b - a).sum::<usize>())
+            });
+            let top = scroll_handle.read().scroll_offset().max(0) as usize;
+            // The renderer keeps two more screens below the visible one.
+            let bottom = top + 3 * props.viewport_height.unwrap_or(24) as usize + folded;
+            bottom.max(row) + 2 * CHUNK_LINES
+        };
+        with_highlighter(|h| {
+            h.set_text(&current_content, token);
+            h.advance(shown, None);
+            h.blocks()
+        })
+    } else {
+        let cached = parsed
             .read()
             .as_ref()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, d)| d.clone());
+            .filter(|(text, _)| Arc::ptr_eq(text, &current_content))
+            .map(|(_, blocks)| blocks.clone());
         cached.unwrap_or_else(|| {
-            let parsed = parse_source(&current_content, token);
-            let mut source_cache = source_cache.clone();
-            source_cache.set(Some((key, parsed.clone())));
-            parsed
+            let blocks = Arc::new(parse_markdown(&current_content).blocks);
+            parsed.set(Some((current_content.clone(), blocks.clone())));
+            blocks
         })
-    } else if let Some(cached_doc) = cache.read().get(&current_content) {
-        cached_doc
-    } else {
-        let parsed = parse_markdown(&current_content);
-        cache.read().insert(&current_content, parsed.clone());
-        parsed
     };
 
     let vh = props.viewport_height;
     let vw = props.viewport_width;
-    let scroll_handle = hooks.use_ref_default::<ScrollViewHandle>();
     let mut pending_g = hooks.use_state(|| false);
     // `stick_to_bottom` is set when the user presses `G`/`End`. Because the
     // document's *measured* content height can still grow after that press
@@ -213,7 +231,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         .read()
         .as_ref()
         .filter(|d| d.file() != props.file_path && props.file_path.is_file())
-        .map(|d| d.retarget(&props.file_path, Some(props.content.clone())));
+        .map(|d| d.retarget(&props.file_path, Some(props.content.to_string())));
     if is_picture && diff.read().is_some() {
         // There are no lines to compare: show the picture instead.
         let mut diff = diff.clone();
@@ -757,15 +775,15 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             let mut changed = false;
             let mut rerender = false;
             if let Some(s) = editor_state.write().as_mut() {
-                let before = s.buf.to_text();
+                let before = s.text();
                 s.view_height = vh.unwrap_or(20) as usize;
                 s.view_width = vw.unwrap_or(80) as usize;
 
                 if handle_key(s, code, ctrl) {
                     quit = true;
                 }
-                let after = s.buf.to_text();
-                if before != after {
+                let after = s.text();
+                if !Arc::ptr_eq(&before, &after) {
                     changed = true;
                     on_change(after);
                 }
@@ -991,7 +1009,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                 ) {
                     View(width: 100pct, flex_direction: FlexDirection::Column, padding_left: pad_left, padding_right: pad_right, padding_top: 1, padding_bottom: 2) {
                     BlocksRenderer(
-                        blocks: doc.blocks,
+                        blocks,
                         content: current_content,
                         file_path: file_path,
                         viewport: Some(Viewport::new(content_vh, column_vw, Some(scroll_handle.read().scroll_offset()))),

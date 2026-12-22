@@ -19,6 +19,30 @@ fn wrapped_rows(text: &str, wrap_width: usize) -> u32 {
         .sum()
 }
 
+/// Rows one line takes with the word wrapping it is really drawn with. Source
+/// files rely on this being exact: whole chunks are replaced by spacers.
+fn word_wrapped_rows(line: &str, wrap_width: usize) -> u32 {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{BuildHasher, RandomState};
+    // Measuring is slow next to a lookup, and every edit asks for all lines.
+    thread_local! {
+        static ROWS: RefCell<(RandomState, HashMap<u64, u32>)> = RefCell::default();
+    }
+    if UnicodeWidthStr::width(line) <= wrap_width {
+        return 1;
+    }
+    ROWS.with_borrow_mut(|(hasher, rows)| {
+        if rows.len() > 100_000 {
+            rows.clear();
+        }
+        *rows.entry(hasher.hash_one((line, wrap_width))).or_insert_with(|| {
+            use iocraft::prelude::*;
+            element!(Text(content: line, wrap: TextWrap::Wrap)).measure(Some(wrap_width)).1.max(1) as u32
+        })
+    })
+}
+
 /// Describes a user-initiated scroll action from a key press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollIntent {
@@ -233,11 +257,19 @@ pub fn estimate_block_height(block: &Block, content: &str, vw: Option<u32>) -> u
         Block::Source { lines, .. } => lines
             .iter()
             .map(|spans| {
+                // Most lines fit: a string is never wider than its bytes.
+                let bytes: usize = spans.iter().map(|(t, _)| t.len()).sum();
+                if bytes <= wrap_width {
+                    return 1;
+                }
                 let text: String = spans.iter().map(|(t, _)| t.as_str()).collect();
                 // Long lines render clipped, plus a short marker.
                 match crate::components::raw_buffer::display_window(&text, None) {
-                    Some((a, b)) => wrapped_rows(&format!("{} … 99.9 MB more on this line", &text[a..b]), wrap_width),
-                    None => wrapped_rows(&text, wrap_width).max(1),
+                    Some((a, b)) => {
+                        let (_, more) = crate::components::raw_buffer::clip_markers(text.len(), a, b);
+                        word_wrapped_rows(&format!("{}{}", &text[a..b], more.unwrap_or_default()), wrap_width)
+                    }
+                    None => word_wrapped_rows(&text, wrap_width),
                 }
             })
             .sum(),
@@ -418,7 +450,7 @@ pub fn compute_scroll_into_view_target(
 /// Like [`compute_visible_range`] but enforces a minimum block count
 /// threshold (500) below which all blocks are rendered without
 /// virtualization. Also adjusts the range to ensure the cursor block
-/// is always visible.
+/// is always visible. `exact` heights (source files) need no such threshold.
 pub fn visible_range_with_cursor(
     scroll_offset: u32,
     viewport_h: u32,
@@ -426,12 +458,13 @@ pub fn visible_range_with_cursor(
     heights: &[u32],
     block_count: usize,
     cursor_block_idx: usize,
+    exact: bool,
 ) -> (usize, usize) {
     if block_count == 0 {
         return (0, 0);
     }
     const VIRTUALIZE_THRESHOLD: usize = 500;
-    let (first_visible, last_visible) = if block_count > VIRTUALIZE_THRESHOLD {
+    let (first_visible, last_visible) = if exact || block_count > VIRTUALIZE_THRESHOLD {
         compute_visible_range(scroll_offset, viewport_h, buffer, heights, block_count)
     } else {
         (0, block_count)
@@ -586,7 +619,7 @@ mod tests {
     #[test]
     fn visible_range_with_cursor_shows_all_below_threshold() {
         let heights: Vec<u32> = (0..=10).collect();
-        let (first, last) = visible_range_with_cursor(5, 10, 20, &heights, 10, 3);
+        let (first, last) = visible_range_with_cursor(5, 10, 20, &heights, 10, 3, false);
         assert_eq!(first, 0);
         assert_eq!(last, 10);
     }
@@ -598,7 +631,7 @@ mod tests {
             heights.push(i);
         }
         // Scroll past the cursor block so it would be off-screen
-        let (first, last) = visible_range_with_cursor(400, 10, 20, &heights, 500, 100);
+        let (first, last) = visible_range_with_cursor(400, 10, 20, &heights, 500, 100, false);
         assert!(first <= 100);
         assert!(last > 100);
     }
@@ -606,7 +639,7 @@ mod tests {
     #[test]
     fn visible_range_with_cursor_empty_returns_zero() {
         let heights = vec![0];
-        let (first, last) = visible_range_with_cursor(0, 10, 20, &heights, 0, 0);
+        let (first, last) = visible_range_with_cursor(0, 10, 20, &heights, 0, 0, false);
         assert_eq!(first, 0);
         assert_eq!(last, 0);
     }

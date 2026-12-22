@@ -48,7 +48,7 @@ pub fn FootnoteBlock(props: &FootnoteBlockProps) -> impl Into<AnyElement<'static
                 #(Some(source))
                 View(flex_direction: FlexDirection::Column, padding_left: marker_width) {
                     BlocksRenderer(
-                        blocks: props.children.get(1..).unwrap_or_default().to_vec(),
+                        blocks: std::sync::Arc::new(props.children.get(1..).unwrap_or_default().to_vec()),
                         file_path: file_path,
                         viewport: props.viewport.clone(),
                         reveal: rest_reveal,
@@ -66,7 +66,7 @@ pub fn FootnoteBlock(props: &FootnoteBlockProps) -> impl Into<AnyElement<'static
             }
             View(flex_grow: 1.0, flex_direction: FlexDirection::Column) {
                 BlocksRenderer(
-                    blocks: props.children.clone(),
+                    blocks: std::sync::Arc::new(props.children.clone()),
                     file_path: file_path,
                     viewport: props.viewport.clone(),
                     reveal: props.reveal.clone().map(|r| r.indented(marker_width)),

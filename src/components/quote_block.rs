@@ -51,7 +51,7 @@ pub fn QuoteBlock(props: &QuoteBlockProps) -> impl Into<AnyElement<'static>> {
             padding_left: 2,
         ) {
             BlocksRenderer(
-                blocks: props.children.clone(),
+                blocks: std::sync::Arc::new(props.children.clone()),
                 file_path: file_path,
                 viewport: props.viewport.clone(),
                 muted: true,
