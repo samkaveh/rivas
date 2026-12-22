@@ -68,15 +68,9 @@ struct Cli {
     /// with Ctrl+T.
     #[arg(short, long, default_value = "tokyo-night")]
     theme: String,
-    /// Enable debug mode: JSONL log to rivas-debug.jsonl + visual overlay annotations
-    #[arg(long)]
+    /// Outline every block and graphic with its size, for debugging layout
+    #[arg(long, alias = "debug-annotations")]
     debug: bool,
-    /// Debug JSON logging only — writes rivas-debug.jsonl without visual overlays
-    #[arg(long)]
-    debug_json_only: bool,
-    /// Show debug layout annotations (visual overlay boxes). Can combine with --debug or --debug-json-only
-    #[arg(long)]
-    debug_annotations: bool,
     /// Math rendering mode. `unicode` (default) shows formulas as Unicode
     /// glyphs that work in any terminal. `image` rasterizes them via the Kitty
     /// graphics protocol for pixel-perfect layout (needs Kitty/WezTerm/Ghostty/Rex).
@@ -117,16 +111,6 @@ struct Cli {
     /// Where to write the export (default: next to the source file)
     #[arg(short, long)]
     output: Option<PathBuf>,
-}
-
-/// Whether debug JSON logging is enabled (from --debug or --debug-json-only)
-fn debug_json_enabled(cli: &Cli) -> bool {
-    cli.debug || cli.debug_json_only
-}
-
-/// Whether visual debug annotations should be shown
-fn debug_annotations_enabled(cli: &Cli) -> bool {
-    cli.debug_annotations || cli.debug
 }
 
 fn find_initial_file_in_dir(dir: &std::path::Path) -> (Option<PathBuf>, String) {
@@ -191,7 +175,7 @@ fn main() -> Result<()> {
             theme::names().collect::<Vec<_>>().join(", ")
         );
     }
-    debug::init(debug_json_enabled(&cli), debug_annotations_enabled(&cli));
+    debug::set_annotations(cli.debug);
     crate::assets::math::set_math_mode(cli.math);
 
     let (mut content, mut file_path, base_dir, initial_show_tree) = match &cli.file {
@@ -253,13 +237,7 @@ fn main() -> Result<()> {
         (None, Some(h)) => output::capabilities::override_cell_size(8, h),
         (None, None) => {}
     }
-    let _caps = output::capabilities::TermCaps::detect()?;
-    debug::log_event(&debug::DebugEvent::TermCaps {
-        ts: debug::elapsed_ms(),
-        cell_w: _caps.cell_w_px,
-        cell_h: _caps.cell_h_px,
-        overridden: cli.cell_width.is_some() || cli.cell_height.is_some(),
-    });
+    output::capabilities::TermCaps::detect()?;
     if cli.force_kitty {
         output::capabilities::force_kitty();
     }
@@ -290,8 +268,6 @@ fn main() -> Result<()> {
                 initial_show_tree: initial_show_tree,
                 content: content.as_str(),
                 action: action.clone(),
-                debug: debug_json_enabled(&cli),
-                debug_annotations: debug_annotations_enabled(&cli),
                 current_file_path: current_file_path.clone(),
                 current_content: current_content.clone(),
             ))
@@ -330,8 +306,6 @@ struct AppProps<'a> {
     initial_show_tree: bool,
     content: &'a str,
     action: Arc<Mutex<AppAction>>,
-    debug: bool,
-    debug_annotations: bool,
     current_file_path: Arc<Mutex<Option<PathBuf>>>,
     current_content: Arc<Mutex<String>>,
 }
@@ -339,7 +313,7 @@ struct AppProps<'a> {
 #[component]
 fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (width, height) = hooks.use_terminal_size();
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context_mut::<SystemContext>();
     let should_exit = hooks.use_state(|| false);
     let content = hooks.use_state(|| props.content.to_string());
     let current_path = hooks.use_state(|| props.file_path.clone());
@@ -347,12 +321,10 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
         let p = current_path.read().clone();
         p.unwrap_or_else(|| props.base_dir.clone())
     };
-    let mouse_captured = hooks.use_state(|| false);
     let cursor_offset = hooks.use_ref(|| 0usize);
     // Feedback for file-open actions (success or failure) shown in the bar.
     let status_msg = hooks.use_state(|| None::<(bool, String)>);
     // Notices are transient: clear each one a few seconds after it appears.
-    let notice_text = status_msg.read().as_ref().map(|(_, t)| t.clone());
     hooks.use_future({
         let mut status_msg = status_msg.clone();
         async move {
@@ -369,7 +341,6 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
             }
         }
     });
-    let _ = notice_text;
     // Tick counter used to drive re-renders while graphics are loading.
     // The future polls pending_graphics_count() every 100 ms and bumps the
     // counter whenever rendering is in progress so the status badge updates.
@@ -424,7 +395,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
         system.exit();
     }
 
-    system.set_mouse_capture(mouse_captured.get());
+    system.set_mouse_capture(false);
     // Flush any pending kitty graphic commands buffered by the background
     // graphics thread.  Must happen here (main render thread) so the writes
     // are atomic w.r.t. iocraft/crossterm output.
@@ -527,11 +498,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
                 initial_show_tree: Some(props.initial_show_tree),
                 viewport_height: height as u32,
                 viewport_width: width as u32,
-                keyboard_navigation: Some(true),
-                follow_ref: None,
                 cursor_offset: Some(cursor_offset),
-                debug: props.debug,
-                debug_annotations: props.debug_annotations,
                 on_change,
                 on_quit,
                 on_open_file,

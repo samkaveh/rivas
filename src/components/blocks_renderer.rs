@@ -124,14 +124,6 @@ pub(crate) fn ScrollIntoViewContainer(
                             );
                             if let Some(target) = target {
                                 scroll_ref.write().scroll_to(target);
-                                debug::log_event(&debug::DebugEvent::CursorScroll {
-                                    ts: debug::elapsed_ms(),
-                                    block_top: block_top_content,
-                                    block_bottom: block_bottom_content,
-                                    scroll_off,
-                                    target,
-                                    viewport_h,
-                                });
                             }
                         }
                         pending.set(false);
@@ -236,10 +228,6 @@ pub struct BlocksRendererProps {
     pub editor_state: Option<Ref<Option<EditorState>>>,
     /// Handle for scrolling the cursor into view.
     pub scroll_handle: Option<Ref<ScrollViewHandle>>,
-    /// `true` to render debug overlays (block boundaries, byte offsets).
-    pub debug: bool,
-    /// `true` to render inline debug annotations (highlight spans, block types).
-    pub debug_annotations: bool,
     /// Stack blocks with no gap between them (list item contents).
     pub tight: bool,
     /// Render prose in the secondary (muted) text color (block quotes).
@@ -287,7 +275,6 @@ pub fn BlocksRenderer(
         cursor_offset_val,
     );
     let file_path = props.file_path.clone();
-    let vh = props.viewport.as_ref().and_then(|v| v.height);
     let vw = props.viewport.as_ref().and_then(|v| v.width);
     let cursor_offset = props.cursor_offset.as_ref().map(|r| r.get());
 
@@ -402,39 +389,6 @@ pub fn BlocksRenderer(
     } else {
         (0, block_counts)
     };
-
-    // Log render tick for debug
-    if props.debug {
-        if let Some(state_ref) = &props.editor_state {
-            let s_opt = state_ref.read();
-            if let Some(s) = s_opt.as_ref() {
-                debug::log_event(&debug::DebugEvent::RenderTick {
-                    ts: debug::elapsed_ms(),
-                    cursor: debug::CursorPos {
-                        byte: s.absolute_byte_offset(),
-                        row: s.row,
-                        col: s.col,
-                    },
-                    scroll: props
-                        .viewport
-                        .as_ref()
-                        .and_then(|v| v.scroll_offset)
-                        .unwrap_or(0),
-                    content_height: props
-                        .scroll_handle
-                        .as_ref()
-                        .map(|h| h.read().content_height() as i32)
-                        .unwrap_or(0),
-                    viewport: debug::ViewportInfo {
-                        w: vw.unwrap_or(80),
-                        h: vh.unwrap_or(24),
-                    },
-                    blocks: block_counts,
-                    mode: format!("{:?}", s.mode),
-                });
-            }
-        }
-    }
 
     let cursor_style = match mode {
         Mode::Insert => CursorStyle::Insert,
@@ -574,7 +528,7 @@ pub fn BlocksRenderer(
                 });
 
                 // Wrap with debug border/label if debug annotations are enabled
-                let rendered = if props.debug_annotations {
+                let rendered = if top_level && debug::are_annotations_enabled() {
                     let (label, color) = match block {
                         Block::Heading { .. } => ("H".to_string(), theme::dbg_heading()),
                         Block::Paragraph { .. } => ("P".to_string(), theme::dbg_paragraph()),
@@ -591,14 +545,6 @@ pub fn BlocksRenderer(
                         Block::Source { .. } => ("Src".to_string(), theme::dbg_code()),
                     };
                     let est_h = estimate_block_height(block, &props.content, vw);
-                    debug::log_event(&debug::DebugEvent::BlockLayout {
-                        ts: debug::elapsed_ms(),
-                        idx: i,
-                        block_type: label.clone(),
-                        span_start: span.0,
-                        span_end: span.1,
-                        est_height: est_h,
-                    });
                     element! {
                         View(flex_direction: FlexDirection::Column) {
                             View(flex_direction: FlexDirection::Row, background_color: color, padding_left: 1) {

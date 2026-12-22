@@ -72,14 +72,6 @@ impl Buffer {
         &self.lines[row.min(self.lines.len().saturating_sub(1))]
     }
 
-    /// Returns a mutable reference to the content of line `row`.
-    ///
-    /// Clamps `row` to the valid range — never panics.
-    pub fn line_mut(&mut self, row: usize) -> &mut String {
-        let idx = row.min(self.lines.len().saturating_sub(1));
-        &mut self.lines[idx]
-    }
-
     /// Returns the number of Unicode characters (scalar values) in line `row`.
     pub fn char_count(&self, row: usize) -> usize {
         self.line(row).chars().count()
@@ -841,7 +833,7 @@ mod tests {
         // β positions: col 2 and col 6; searching backward from col 8 finds col 6
         let result = b.search_backward("β", 0, 8);
         assert!(result.is_some());
-        let (r, c) = result.unwrap();
+        let (_, c) = result.unwrap();
         assert_eq!(c, 6);
     }
 

@@ -1082,7 +1082,7 @@ mod tests {
             Block::Code {
                 language,
                 code,
-                span,
+                ..
             } => {
                 assert_eq!(language.as_deref(), Some("python"));
                 assert!(code.contains("def main()"))
@@ -1141,7 +1141,7 @@ $$
     #[test]
     fn bold_paragraph() {
         let doc = parse_markdown("**bold text**");
-        if let Block::Paragraph { content, span } = &doc.blocks[0] {
+        if let Block::Paragraph { content, .. } = &doc.blocks[0] {
             assert!(content.iter().any(|i| matches!(i, Inline::Bold(_))));
         } else {
             panic!("Expected Paragraph with Bold inline");
@@ -1151,7 +1151,7 @@ $$
     #[test]
     fn nested_formatting() {
         let doc = parse_markdown("***bold italic***");
-        if let Block::Paragraph { content, span } = &doc.blocks[0] {
+        if let Block::Paragraph { content, .. } = &doc.blocks[0] {
             // pulldown_cmark nests emphasis inside strong (or vice versa)
             let has_nested = content.iter().any(|i| match i {
                 Inline::Bold(ch) => ch.iter().any(|c| matches!(c, Inline::Italic(_))),
@@ -1171,7 +1171,7 @@ $$
     #[test]
     fn link() {
         let doc = parse_markdown("[click here](https://example.com)");
-        if let Block::Paragraph { content, span } = &doc.blocks[0] {
+        if let Block::Paragraph { content, .. } = &doc.blocks[0] {
             assert!(content.iter().any(|i| matches!(i, Inline::Link { .. })));
         } else {
             panic!("Expected Paragraph with Link");
@@ -1187,13 +1187,13 @@ $$
     #[test]
     fn thematic_break() {
         let doc = parse_markdown("---");
-        assert!(matches!(&doc.blocks[0], Block::ThematicBreak { span }));
+        assert!(matches!(&doc.blocks[0], Block::ThematicBreak { .. }));
     }
 
     #[test]
     fn strikethrough() {
         let doc = parse_markdown("~~deleted~~");
-        if let Block::Paragraph { content, span } = &doc.blocks[0] {
+        if let Block::Paragraph { content, .. } = &doc.blocks[0] {
             assert!(
                 content
                     .iter()

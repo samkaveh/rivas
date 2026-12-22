@@ -95,7 +95,6 @@ pub fn CodeBlock(props: &CodeBlockProps, mut hooks: Hooks) -> impl Into<AnyEleme
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::components::highlight::{SS, TS};
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};

@@ -2396,7 +2396,7 @@ mod tests {
         // β at cols 2 and 6; searching backward from col 8 finds col 6
         let result = b.search_backward("β", 0, 8);
         assert!(result.is_some());
-        let (r, c) = result.unwrap();
+        let (_, c) = result.unwrap();
         assert_eq!(c, 6);
     }
 
@@ -2600,7 +2600,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_X_deletes_back() {
+    fn unicode_shift_x_deletes_back() {
         let mut s = ed("αβγ");
         s.col = 1;
         key(&mut s, 'X');
@@ -2962,7 +2962,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_A_end_of_line() {
+    fn unicode_shift_a_end_of_line() {
         let mut s = ed("αβγ");
         key(&mut s, 'A');
         assert_eq!(s.col, 3); // after last char
@@ -2970,7 +2970,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_I_first_non_blank() {
+    fn unicode_shift_i_first_non_blank() {
         let mut s = ed("   αβγ");
         key(&mut s, 'I');
         assert_eq!(s.col, 3);

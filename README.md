@@ -173,7 +173,7 @@ rivas export [--format html|pdf] [-o OUTPUT] FILE.md
 | `--cell-height <PX>` | Override the pixel height of a terminal cell (see `--cell-width`). If only one axis is given, the other defaults to 8. |
 | `--format <FORMAT>` | Export format: `html` or `pdf`. Defaults to the `-o` file's extension, else `html`. |
 | `-o, --output <FILE>` | Where to write an export (default: next to the source file). |
-| `--debug` | Enable debug logging and visual overlay annotations. |
+| `--debug` | Outline every block and graphic with its size, for debugging layout. |
 
 ### 📂 Opening Folders and File Tree
 

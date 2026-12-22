@@ -184,11 +184,6 @@ impl Viewport {
     pub fn height(&self) -> u32 {
         self.height.unwrap_or(24)
     }
-
-    /// Returns the viewport width in columns, defaulting to 80.
-    pub fn width(&self) -> u32 {
-        self.width.unwrap_or(80)
-    }
 }
 /// Vertical space (in rows) inserted *after* `block` when it is followed by
 /// `next`. This is the single source of truth for the document's vertical
@@ -490,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn intent_G_scrolls_to_bottom() {
+    fn intent_shift_g_scrolls_to_bottom() {
         let (intent, pending) = intent_from_key(KeyCode::Char('G'), false, false, false);
         assert_eq!(intent, ScrollIntent::ToBottom);
         assert!(!pending);

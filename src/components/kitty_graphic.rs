@@ -1,5 +1,4 @@
 use crate::components::scroll::ScrollPosition;
-use crate::debug;
 use crate::output::graphics_manager::{
     GfxRect, GfxSource, IMAGE_HEIGHT_CACHE, ReleaseGuard, acquire, detach, dims, gfx_error, place,
     release,
@@ -155,22 +154,8 @@ impl UseKittyGraphic for Hooks<'_, '_> {
 
                 if visible {
                     place(key.clone(), rect_cmd);
-                    debug::log_event(&debug::DebugEvent::ImagePlace {
-                        ts: debug::elapsed_ms(),
-                        id: 0,
-                        x,
-                        y: render_y,
-                        cols: visible_cols,
-                        rows: actual_vis_rows,
-                        src_y_offset: top_clip_rows,
-                    });
                 } else {
                     detach(key.clone());
-                    debug::log_event(&debug::DebugEvent::ImageDetach {
-                        ts: debug::elapsed_ms(),
-                        id: 0,
-                        reason: "scrolled_offscreen".into(),
-                    });
                 }
             }
         }

@@ -14,7 +14,6 @@ use crate::components::file_tree::{FileNode, FileTreePanel, tree_rows};
 use crate::components::scroll::{
     ScrollDelta, ScrollIntent, Viewport, intent_from_key, scroll_delta,
 };
-use crate::debug;
 use crate::document::cache::ParseCache;
 use crate::document::parser::parse_markdown;
 use crate::document::source::parse_source;
@@ -35,16 +34,8 @@ pub struct DocumentProps {
     pub viewport_height: Option<u32>,
     /// Width of the visible viewport in columns (for line wrapping).
     pub viewport_width: Option<u32>,
-    /// `true` to enable keyboard navigation (scrolling, editing).
-    pub keyboard_navigation: Option<bool>,
-    /// Reference to scroll a specific element into view (e.g., a link target).
-    pub follow_ref: Option<Ref<usize>>,
     /// Reference to the cursor byte offset for editor cursor rendering.
     pub cursor_offset: Option<Ref<usize>>,
-    /// `true` to enable debug overlay rendering.
-    pub debug: bool,
-    /// `true` to render inline debug annotations.
-    pub debug_annotations: bool,
     /// Callback fired when the buffer content changes (for auto-save, etc.).
     pub on_change: Handler<String>,
     /// Callback fired when the user requests quit (`:q`, `ZZ`, Ctrl-C).
@@ -101,21 +92,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     let cursor_row_col = state_guard.as_ref().and_then(|s| Some((s.row, s.col)));
     let is_modified = state_guard.as_ref().map(|s| s.modified).unwrap_or(false);
     let line_count = state_guard.as_ref().map(|s| s.buf.line_count()).unwrap_or(1);
-    let cursor_line_preview = state_guard.as_ref().and_then(|s| {
-        let (row, col) = (s.row, s.col);
-        let line = s.buf.line(row);
-        let byte = s.buf.byte_offset(row, col);
-        let before = &line[..byte.min(line.len())];
-        let (cursor_ch, after) = if col < s.buf.char_count(row) {
-            let c = line[byte..].chars().next()?;
-            let char_len = c.len_utf8();
-            let after_byte = (byte + char_len).min(line.len());
-            (c.to_string(), line[after_byte..].to_string())
-        } else {
-            (" ".to_string(), String::new())
-        };
-        Some((before.to_string(), cursor_ch, after))
-    });
     drop(state_guard);
 
     // To trigger re-renders on edit
@@ -191,7 +167,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
 
     let vh = props.viewport_height;
     let vw = props.viewport_width;
-    let _keyboard_navigation = props.keyboard_navigation.unwrap_or(true);
     let scroll_handle = hooks.use_ref_default::<ScrollViewHandle>();
     let mut pending_g = hooks.use_state(|| false);
     // `stick_to_bottom` is set when the user presses `G`/`End`. Because the
@@ -201,7 +176,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     // We re-pin to the bottom on every frame until the viewport is actually at
     // the measured bottom, then clear the intent.
     let mut stick_to_bottom = hooks.use_state(|| false);
-    let _follow_ref = props.follow_ref;
     let on_change = props.on_change.clone();
     let on_quit = props.on_quit.clone();
 
@@ -363,14 +337,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                 let off = scroll_handle.read().scroll_offset();
                 let target = (content_h - vph).max(0);
                 let at_bottom = off >= target;
-                debug::log_event(&debug::DebugEvent::StickBottom {
-                    ts: debug::elapsed_ms(),
-                    active: stick_to_bottom.get(),
-                    content_h,
-                    off,
-                    target,
-                    repin: !at_bottom,
-                });
                 if at_bottom {
                     stick_to_bottom.set(false);
                 } else {
@@ -383,7 +349,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
 
     hooks.use_terminal_events({
         let mut scroll_handle = scroll_handle;
-        let _content = current_content.clone();
         let cursor_offset = props.cursor_offset.clone();
         let mut editor_state = editor_state.clone();
         let mut tick = tick.clone();
@@ -896,11 +861,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
 
             let new_scroll = scroll_handle.read().scroll_offset();
             if old_scroll != new_scroll {
-                debug::log_event(&debug::DebugEvent::Scroll {
-                    ts: debug::elapsed_ms(),
-                    old: old_scroll,
-                    new: new_scroll,
-                });
             }
         }
     });
@@ -966,7 +926,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     } else {
         None
     };
-    let _ = &cursor_line_preview;
     let pending = props.pending_graphics;
     let explorer_focused = tree_open && tree_focus.get();
     let (mode_label, mode_color) = if explorer_focused && current_mode == Mode::Normal {
@@ -1039,8 +998,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                         cursor_offset: props.cursor_offset.clone(),
                         editor_state: Some(editor_state.clone()),
                         scroll_handle: Some(scroll_handle.clone()),
-                        debug: props.debug,
-                        debug_annotations: props.debug_annotations,
                     )
                     }
                 }
@@ -1193,10 +1150,6 @@ fn adjust_graphics(delta: f32) {
     let next = crate::output::capabilities::graphics_scale() + delta;
     if crate::output::capabilities::set_graphics_scale(next) {
         crate::output::graphics_manager::refresh_graphics();
-        debug::log_event(&debug::DebugEvent::GraphicsScale {
-            ts: debug::elapsed_ms(),
-            scale: crate::output::capabilities::graphics_scale(),
-        });
     }
 }
 
