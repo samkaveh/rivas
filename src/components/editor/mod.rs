@@ -108,6 +108,12 @@ impl EditorState {
         }
     }
 
+    /// Whether the file is a picture: there is no text to edit, and writing the
+    /// (empty) buffer would destroy it.
+    pub(crate) fn is_picture(&self) -> bool {
+        crate::filetype::is_picture(std::path::Path::new(&self.filename))
+    }
+
     /// Returns the numeric count from the count buffer, defaulting to 1.
     pub(crate) fn count(&self) -> usize {
         self.count_buf.parse::<usize>().unwrap_or(1).max(1)
@@ -510,6 +516,17 @@ impl EditorState {
             }
             return false;
         }
+        if self.is_picture() {
+            match cmd.trim() {
+                "w" | "write" => {
+                    self.message = "E: Images are read-only".into();
+                    return false;
+                }
+                // Nothing to save: just quit.
+                "wq" | "x" | "wq!" => return true,
+                _ => {}
+            }
+        }
         match cmd.trim() {
             "w" | "write" => {
                 let p = std::path::Path::new(&self.filename);
@@ -688,6 +705,27 @@ mod tests {
         for c in chars.chars() {
             key(s, c);
         }
+    }
+
+    #[test]
+    fn pictures_are_never_edited_or_written() {
+        let path = std::env::temp_dir().join(format!("rivas_ro_{}.png", std::process::id()));
+        std::fs::write(&path, "image bytes").unwrap();
+        let mut s = EditorState::new(path.to_string_lossy().to_string(), "");
+        keys(&mut s, "ihello");
+        esc(&mut s);
+        keys(&mut s, "op");
+        assert_eq!(s.mode, Mode::Normal);
+        assert_eq!(s.buf.to_text(), "");
+        assert!(!s.modified);
+        for (cmd, quits) in [("w", false), ("write", false), ("wq", true), ("x", true), ("wq!", true), ("q", true)] {
+            s.cmd_buf = cmd.into();
+            assert_eq!(s.execute_command(), quits, "{cmd}");
+        }
+        key(&mut s, 'Z');
+        assert!(handle_key(&mut s, KeyCode::Char('Z'), false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "image bytes");
+        let _ = std::fs::remove_file(&path);
     }
 
     // ═════════════════════════════════════════════════════════════════════

@@ -35,14 +35,23 @@ enum AppAction {
 /// Switches to `new_path`, first auto-saving the current buffer to *its own*
 /// file (never the file being opened) when modified on disk.
 fn switch_file(old_path: &PathBuf, new_path: &PathBuf, content: &str) -> anyhow::Result<String> {
-    if old_path != new_path && old_path.exists() && old_path.is_file() {
-        if let Ok(on_disk) = fs::read_to_string(old_path) {
-            if on_disk != content {
-                let _ = fs::write(old_path, content);
-            }
+    if old_path != new_path {
+        auto_save(old_path, content);
+    }
+    Ok(filetype::read_editable(new_path)?)
+}
+
+/// Writes the buffer to its file when it differs from what is on disk.
+/// Pictures have no buffer text and are never written.
+fn auto_save(path: &std::path::Path, content: &str) {
+    if !path.is_file() || filetype::is_picture(path) {
+        return;
+    }
+    if let Ok(on_disk) = fs::read_to_string(path) {
+        if on_disk != content {
+            let _ = fs::write(path, content);
         }
     }
-    Ok(fs::read_to_string(new_path)?)
 }
 
 #[derive(Parser)]
@@ -52,7 +61,7 @@ fn switch_file(old_path: &PathBuf, new_path: &PathBuf, content: &str) -> anyhow:
     about = "Terminal markdown viewer and editor with pixel perfect rendering"
 )]
 struct Cli {
-    /// Markdown file to view (reads stdin if omitted)
+    /// Markdown, text or image file to view (reads stdin if omitted)
     file: Option<PathBuf>,
     /// Color theme. One of: tokyo-night (default), dracula, nord,
     /// gruvbox-dark, catppuccin-mocha, solarized-light. Cycle at runtime
@@ -193,7 +202,7 @@ fn main() -> Result<()> {
                 let (file, text) = find_initial_file_in_dir(&canon);
                 (text, file, canon, true)
             } else if path.exists() {
-                let text = fs::read_to_string(path)?;
+                let text = filetype::read_editable(path)?;
                 // A bare file name has an empty parent: that's the current folder.
                 let parent = path
                     .parent()
@@ -201,6 +210,8 @@ fn main() -> Result<()> {
                     .unwrap_or_else(|| std::path::Path::new("."));
                 let canon_dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
                 (text, Some(path.clone()), canon_dir, false)
+            } else if filetype::is_picture(path) {
+                anyhow::bail!("Image not found: {}", path.display());
             } else {
                 // Create the file (and parent directories) if it doesn't exist
                 if let Some(parent) = path.parent() {
@@ -296,15 +307,9 @@ fn main() -> Result<()> {
                 if let Some(selected) = run_fuzzy_finder() {
                     // Auto-save current file if it exists and content is modified
                     if let Some(ref path) = file_path {
-                        if path.is_file() {
-                            if let Ok(on_disk) = fs::read_to_string(path) {
-                                if on_disk != content {
-                                    let _ = fs::write(path, &content);
-                                }
-                            }
-                        }
+                        auto_save(path, &content);
                     }
-                    if let Ok(new_content) = fs::read_to_string(&selected) {
+                    if let Ok(new_content) = filetype::read_editable(&selected) {
                         content = new_content.clone();
                         file_path = Some(selected.clone());
                         *current_file_path.lock().unwrap() = Some(selected);
@@ -369,10 +374,18 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
     // The future polls pending_graphics_count() every 100 ms and bumps the
     // counter whenever rendering is in progress so the status badge updates.
     let mut render_tick = hooks.use_state(|| 0u8);
+    // It keeps going briefly after the last one loads: showing a finished
+    // graphic takes a few more frames (measure, place, flush).
     hooks.use_future(async move {
+        let mut settle = 0u8;
         loop {
             smol::Timer::after(std::time::Duration::from_millis(100)).await;
             if graphics_manager::pending_graphics_count() > 0 {
+                settle = 5;
+            } else {
+                settle = settle.saturating_sub(1);
+            }
+            if settle > 0 || graphics_manager::has_pending_output() {
                 render_tick.set(render_tick.get().wrapping_add(1));
             }
         }
@@ -469,7 +482,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
                         }
                     }
                     Err(_) => {
-                        status_msg.set(Some((false, format!("✗ Not a text file: {name}"))));
+                        status_msg.set(Some((false, format!("✗ Cannot open: {name}"))));
                     }
                 }
             }
@@ -601,4 +614,25 @@ fn run_fuzzy_finder() -> Option<PathBuf> {
 
     let selected = output.selected_items.first()?;
     Some(PathBuf::from(selected.output().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_files_never_writes_pictures() {
+        let dir = std::env::temp_dir().join(format!("rivas_switch_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (png, md) = (dir.join("a.png"), dir.join("b.md"));
+        // Valid UTF-8, so only the file type protects it.
+        fs::write(&png, "image bytes").unwrap();
+        fs::write(&md, "old").unwrap();
+
+        assert_eq!(switch_file(&md, &png, "new").unwrap(), "");
+        assert_eq!(fs::read_to_string(&md).unwrap(), "new");
+        assert_eq!(switch_file(&png, &md, "").unwrap(), "new");
+        assert_eq!(fs::read_to_string(&png).unwrap(), "image bytes");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

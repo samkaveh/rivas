@@ -392,17 +392,18 @@ pub fn FileTreePanel(props: &FileTreePanelProps) -> impl Into<AnyElement<'static
                         ""
                     };
                     // Everything rivas can open reads at full strength;
-                    // images and binaries are dimmed.
-                    let is_text = !node.is_dir && matches!(
-                        crate::filetype::kind_of(Path::new(&node.name)),
+                    // other binaries are dimmed.
+                    let name = Path::new(&node.name);
+                    let opens = !node.is_dir && (crate::filetype::is_picture(name) || matches!(
+                        crate::filetype::kind_of(name),
                         crate::filetype::FileKind::Markdown | crate::filetype::FileKind::Text
-                    );
+                    ));
                     let mark = props.marks.get(&node.path).copied();
                     let color = if is_current {
                         theme::blue()
                     } else if let Some(m) = mark.filter(|m| *m != Mark::Folder) {
                         m.color()
-                    } else if node.is_dir || is_text {
+                    } else if node.is_dir || opens {
                         theme::fg()
                     } else {
                         theme::comment()

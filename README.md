@@ -26,7 +26,8 @@ protocol.
 - Structure-aware editing for Rust, Python, JavaScript and TypeScript: a marker follows the current function, loop or `if` branch, with folding, function / class motions and text objects.
 - A LazyVim-style `Space` menu that lists every action, so nothing has to be memorized.
 - Vim-style keyboard navigation in the rendered viewer.
-- Any text file, not just Markdown: source code, configs and plain text open syntax-highlighted (and editable) in the terminal and the browser; the browser also shows images.
+- Any text file, not just Markdown: source code, configs and plain text open syntax-highlighted (and editable) in the terminal and the browser.
+- Image files (PNG, JPEG, GIF, WebP, BMP, ICO) open directly: `rivas photo.jpg`, or pick one in the explorer.
 - Export Markdown as a self-contained HTML page or a PDF (`rivas export notes.md`, `:export pdf`, or the browser's Export menu).
 - Diffs between any two versions of a file, in the terminal and the browser: unsaved edits, working tree, staged, any commit/branch/tag, or another file (see [Comparing versions](#-comparing-versions-diff)).
 
@@ -293,6 +294,11 @@ text are shown syntax-highlighted (by extension, plus names like `Makefile`
 and `Dockerfile`) and can be edited in place just like Markdown. In the
 browser, the file list shows every file: text files open in a code view with
 line numbers, images are displayed, and binaries can be opened raw.
+
+Images (PNG, JPEG, GIF, WebP, BMP and ICO) also open in the terminal, from the
+command line, the explorer or `Ctrl+P`. They are scaled down to fit the pane,
+`[` / `]` shrink and grow them, and they are read-only. This needs a
+Kitty-compatible terminal. SVG files open as editable source.
 
 ### Themes
 

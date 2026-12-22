@@ -98,7 +98,7 @@ fn load_local_image(path: &Path, max_width: u32) -> Result<ImageData> {
         return svg_to_png(&svg, max_width);
     }
 
-    if path_str.ends_with(".gif") {
+    if path_str.to_lowercase().ends_with(".gif") {
         return load_gif_frames(path, max_width);
     }
 

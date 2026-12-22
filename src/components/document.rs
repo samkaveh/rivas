@@ -6,6 +6,7 @@ use crate::components::blocks_renderer::BlocksRenderer;
 use crate::components::editor::{Buffer, EditorState, Mode, handle_key};
 use crate::components::diff_view::{self, DiffState, Outcome as DiffOutcome, Pick};
 use crate::components::help::HelpOverlay;
+use crate::components::image::Image;
 use crate::components::leader::DiffPreset;
 use crate::diff::Side;
 use crate::components::leader::{self, LeaderAction, LeaderMenu, Step};
@@ -128,6 +129,10 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             let path_str = props.file_path.to_string_lossy().to_string();
             move || {
                 if let Some(s) = editor_state.write().as_mut() {
+                    if s.filename != path_str {
+                        // The previous file was saved when this one opened.
+                        s.modified = false;
+                    }
                     s.filename = path_str.clone();
                     if s.buf.to_text() != content {
                         s.buf = Buffer::new(&content);
@@ -137,6 +142,13 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             }
         },
         (content_prop.clone(), props.file_path.clone()),
+    );
+
+    // Pictures replace the text column; their buffer is empty and read-only.
+    let is_picture = crate::filetype::is_picture(&props.file_path);
+    let picture_size = hooks.use_memo(
+        || is_picture.then(|| image::image_dimensions(&props.file_path).ok()).flatten(),
+        props.file_path.clone(),
     );
 
     // Use parse cache to memoize markdown parsing
@@ -228,7 +240,13 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         .as_ref()
         .filter(|d| d.file() != props.file_path && props.file_path.is_file())
         .map(|d| d.retarget(&props.file_path, Some(props.content.clone())));
-    if let Some(next) = retargeted {
+    if is_picture && diff.read().is_some() {
+        // There are no lines to compare: show the picture instead.
+        let mut diff = diff.clone();
+        *diff.write() = None;
+        let mut back = diff_return_scroll.clone();
+        back.set(None);
+    } else if let Some(next) = retargeted {
         let mut diff = diff.clone();
         *diff.write() = Some(next);
         // The remembered scroll offset belonged to the previous file.
@@ -243,6 +261,11 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             let mut back = diff_return_scroll.clone();
             back.set(Some(scroll_handle.read().scroll_offset()));
         }
+        let mut handle = scroll_handle.clone();
+        *handle.write() = ScrollViewHandle::default();
+    }
+    if is_picture {
+        // Pictures have no scroll view either: drop the link to the old one.
         let mut handle = scroll_handle.clone();
         *handle.write() = ScrollViewHandle::default();
     }
@@ -905,7 +928,9 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         .saturating_sub(if tree_open { TREE_WIDTH } else { 0 });
     // Text column: capped and centered; the scrollbar takes the last column.
     let usable = pane_w.saturating_sub(1);
-    let col_w = usable.saturating_sub(2 * MIN_SIDE).min(MAX_COLUMN).max(16);
+    // Pictures are not prose: they may use the whole pane.
+    let max_column = if is_picture { u32::MAX } else { MAX_COLUMN };
+    let col_w = usable.saturating_sub(2 * MIN_SIDE).min(max_column).max(16);
     let side = usable.saturating_sub(col_w);
     let pad_left = side / 2;
     let pad_right = side - pad_left;
@@ -926,7 +951,11 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     let display_name = display_path(&props.file_path, props.base_dir.as_deref());
     let (row, col) = cursor_row_col.unwrap_or((0, 0));
     let percent = if line_count <= 1 { 100 } else { (row * 100) / (line_count - 1) };
-    let position = format!("{}:{}", row + 1, col + 1);
+    let position = if is_picture {
+        picture_size.map(|(w, h)| format!("{w}×{h}")).unwrap_or_default()
+    } else {
+        format!("{}:{}  {percent}%", row + 1, col + 1)
+    };
     let message: Option<(Color, String)> = if current_mode == Mode::Command {
         None
     } else if let Some((ok, text)) = props.notice.clone() {
@@ -942,6 +971,8 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     let explorer_focused = tree_open && tree_focus.get();
     let (mode_label, mode_color) = if explorer_focused && current_mode == Mode::Normal {
         ("EXPLORER", theme::cyan())
+    } else if is_picture && current_mode == Mode::Normal {
+        ("IMAGE", current_mode.color())
     } else {
         (current_mode.label(), current_mode.color())
     };
@@ -967,6 +998,30 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     // terminal graphics) unmounts meanwhile so no image shows through.
     let main_pane = match diff_pane {
         Some(pane) => pane,
+        None if is_picture => {
+            // Absolute, so it is not resolved against the file's own folder.
+            let url = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+            let name = url.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            element! {
+                // Keyed by file, so each picture gets its own terminal graphic.
+                View(
+                    key: url.clone(),
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    padding_top: 1,
+                    overflow: Overflow::Hidden,
+                ) {
+                    Image(
+                        url: url.to_string_lossy().to_string(),
+                        file_path: file_path,
+                        alt: Some(format!("{name} (this terminal cannot display images)")),
+                        viewport: Some(Viewport::new(content_vh, column_vw, Some(0))),
+                    )
+                }
+            }
+            .into_any()
+        }
         None => element! {
             View(flex_grow: 1.0) {
                 ScrollView(
@@ -1055,7 +1110,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                 }
             }.into_any()))
             View(padding_right: 2, flex_shrink: 0.0) {
-                Text(content: format!("{position}  {percent}%"), color: theme::muted(), wrap: TextWrap::NoWrap)
+                Text(content: position, color: theme::muted(), wrap: TextWrap::NoWrap)
             }
             View(padding_right: 1, flex_shrink: 0.0, flex_direction: FlexDirection::Row) {
                 Text(content: "Space", color: theme::fg(), weight: Weight::Bold)
@@ -1093,6 +1148,12 @@ fn open_diff(
         }
         return;
     }
+    if crate::filetype::is_picture(file) {
+        if let Some(s) = editor_state.write().as_mut() {
+            s.message = "E: Images cannot be compared".into();
+        }
+        return;
+    }
     let head = || Side::Rev { rev: "HEAD".into(), path: None };
     let (a, b) = match preset {
         DiffPreset::Default | DiffPreset::PickFrom | DiffPreset::OtherFile => DiffState::default_sides(file, buffer.is_some()),
@@ -1115,6 +1176,9 @@ fn open_diff(
 fn command_sides(file: &std::path::Path, sides: &(Option<String>, Option<String>)) -> Result<(Side, Side), String> {
     if file.is_dir() || file.as_os_str().is_empty() {
         return Err("E: Open a file to compare its versions".into());
+    }
+    if crate::filetype::is_picture(file) {
+        return Err("E: Images cannot be compared".into());
     }
     let parse = |spec: &str| Side::resolve(spec, file).ok_or_else(|| format!("E: Not a version to compare: {spec}"));
     match sides {

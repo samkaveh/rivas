@@ -34,6 +34,8 @@ image = { version = "0.25", default-features = false, features = [
   "jpeg",
   "gif",
   "webp",
+  "bmp",
+  "ico",
 ] }
 resvg = "0.47.0"
 typst = "0.14.2"

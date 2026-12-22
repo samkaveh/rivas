@@ -844,6 +844,11 @@ pub fn pending_graphics_count() -> usize {
     graphics().pending_count()
 }
 
+/// Whether graphics commands are waiting for the next [`flush_output`].
+pub fn has_pending_output() -> bool {
+    !PENDING_OUTPUT.lock().unwrap().is_empty()
+}
+
 /// Drain the pending kitty output buffer to stdout.  Must be called from the
 /// main render thread (inside the iocraft component tree) so that cursor-
 /// positioning escape sequences are written atomically with respect to
