@@ -443,14 +443,14 @@ impl DiffState {
 // ── Drawing ──────────────────────────────────────────────────────────────────
 
 /// A run of text with its colors.
-struct Frag {
-    text: String,
-    fg: Color,
-    bg: Option<Color>,
-    bold: bool,
+pub(crate) struct Frag {
+    pub text: String,
+    pub fg: Color,
+    pub bg: Option<Color>,
+    pub bold: bool,
 }
 
-fn frag(text: impl Into<String>, fg: Color) -> Frag {
+pub(crate) fn frag(text: impl Into<String>, fg: Color) -> Frag {
     Frag {
         text: text.into(),
         fg,
@@ -459,7 +459,7 @@ fn frag(text: impl Into<String>, fg: Color) -> Frag {
     }
 }
 
-fn tint(c: Color, amount: f32) -> Color {
+pub(crate) fn tint(c: Color, amount: f32) -> Color {
     theme::blend(theme::bg(), c, amount)
 }
 
@@ -537,7 +537,7 @@ fn code_frags(line: &DiffLine, hl: Option<&Vec<(String, Color)>>) -> Vec<Frag> {
 }
 
 /// Clips runs to the columns `[skip, skip + width)`, expanding tabs.
-fn clip(frags: Vec<Frag>, skip: usize, width: usize) -> Vec<Frag> {
+pub(crate) fn clip(frags: Vec<Frag>, skip: usize, width: usize) -> Vec<Frag> {
     let mut out = Vec::new();
     let mut col = 0usize;
     let end = skip + width;
@@ -574,7 +574,7 @@ fn line_no(n: Option<usize>, w: usize) -> String {
     }
 }
 
-fn row_element(frags: Vec<Frag>, width: u32, bg: Option<Color>) -> AnyElement<'static> {
+pub(crate) fn row_element(frags: Vec<Frag>, width: u32, bg: Option<Color>) -> AnyElement<'static> {
     element! {
         View(height: 1, width, flex_direction: FlexDirection::Row, overflow: Overflow::Hidden, background_color: bg.unwrap_or(theme::bg())) {
             #(frags.into_iter().filter(|f| !f.text.is_empty()).map(|f| {

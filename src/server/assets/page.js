@@ -279,6 +279,7 @@
     if (src && window.hljs && !src.dataset.highlighted) {
       try { hljs.highlightElement(src); } catch { /* plain */ }
     }
+    showFound(false);
     setLive('', 'Live');
   }
 
@@ -310,6 +311,7 @@
       editor.load();
       const hash = new URL(url, location.href).hash;
       if (keepScroll) scroller.scrollTop = top;
+      else if (new URL(url, location.href).searchParams.has('line')) showFound(true);
       else if (hash) document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView();
       else scroller.scrollTop = 0;
     } catch (e) {
@@ -339,6 +341,7 @@
     const on = force ?? !body.classList.contains('view-source');
     body.classList.toggle('view-source', on);
     $('#source-btn')?.setAttribute('aria-pressed', String(on));
+    showFound(false);
   }
   async function copyMarkdown() {
     const text = editor.active ? $('#editor-input').value : ($('#source-code')?.textContent ?? '');
@@ -626,12 +629,282 @@
   window.addEventListener('pagehide', disconnectLive);
   window.addEventListener('pageshow', connectLive);
 
+  // ── Search in files ─────────────────────────────────────────────────────
+  const finder = {
+    timer: null,
+    request: null,
+    regex: false,
+    index: -1,
+    get dialog() { return $('#search'); },
+    get input() { return $('#search-input'); },
+    get list() { return $('#search-results'); },
+    get hits() { return $$('.search-hit', this.list); },
+    replacing: false,
+    truncated: false,
+    // The listed hits that are ticked, once the list fits what was typed.
+    get chosen() { return this.hits.filter((row) => !row.classList.contains('left-out')).map((row) => row.hit); },
+    toggleReplace(on = !this.replacing) {
+      if (on === this.replacing) return;
+      this.replacing = on;
+      $('#replace-toggle').setAttribute('aria-pressed', String(on));
+      $('#replace-bar').hidden = !on;
+      if (!this.dialog.open) return;
+      (on && this.input.value ? $('#replace-input') : this.input).focus();
+      this.search(true);
+    },
+    syncReplace(ready) {
+      $('#replace-all').disabled = !(ready && this.replacing && !this.truncated && this.chosen.length);
+    },
+    async replaceAll() {
+      if ($('#replace-all').disabled) return;
+      if (editor.dirty) { this.status('Save or discard your edits first', true); return; }
+      const hits = this.chosen;
+      const count = hits.reduce((n, h) => n + h.new.length, 0);
+      const files = new Set(hits.map((h) => h.path)).size;
+      const text = $('#replace-input').value;
+      if (!confirm(`Replace ${count} ${count === 1 ? 'match' : 'matches'} in ${files} ${files === 1 ? 'file' : 'files'} ${text ? `with “${text}”` : 'with nothing (delete them)'}?\n\nThis changes the files on disk and cannot be undone here.`)) return;
+      this.syncReplace(false);
+      try {
+        const res = await fetch('/api/replace', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Rivas-Replace': '1' },
+          body: JSON.stringify({ q: this.input.value, regex: this.regex, replace: text, lines: hits.map((h) => [h.path, h.line, h.check]) }),
+        });
+        if (!res.ok) throw new Error(res.status);
+        const data = await res.json();
+        await this.search();
+        this.status(data.error || data.summary, !data.complete);
+      } catch {
+        this.status('Replacing failed', true);
+      }
+    },
+    open(replacing = false) {
+      if (this.dialog.open) return;
+      this.toggleReplace(replacing);
+      this.dialog.showModal();
+      this.input.focus();
+      this.input.select();
+      // Files may have changed since the results were listed.
+      if (this.input.value) this.search(true);
+    },
+    status(text, error = false) {
+      const el = $('#search-status');
+      el.textContent = text;
+      el.classList.toggle('error', error);
+    },
+    queue() {
+      clearTimeout(this.timer);
+      this.syncReplace(false);
+      this.timer = setTimeout(() => this.search(), 120);
+    },
+    toggleRegex() {
+      this.regex = !this.regex;
+      $('#search-regex').setAttribute('aria-pressed', String(this.regex));
+      this.input.focus();
+      this.search();
+    },
+    async search(keepIndex = false) {
+      clearTimeout(this.timer);
+      this.request?.abort();
+      this.syncReplace(false);
+      const request = this.request = new AbortController();
+      const q = this.input.value;
+      if (!q) { this.show([]); this.status('Lowercase finds any case; a capital letter matches exactly'); return; }
+      try {
+        const params = new URLSearchParams({ q });
+        if (this.regex) params.set('regex', '1');
+        if (this.replacing) params.set('replace', $('#replace-input').value);
+        const res = await fetch('/api/search?' + params, { signal: request.signal });
+        if (!res.ok) throw new Error(res.status);
+        const data = await res.json();
+        if (data.error) { this.show([]); this.status('Invalid regex: ' + data.error, true); return; }
+        this.truncated = data.truncated;
+        this.show(data.hits, keepIndex ? this.index : 0);
+        this.status(!data.hits.length ? 'No matches'
+          : this.replacing && data.truncated ? data.summary + ' · too many to replace, narrow the search' : data.summary);
+        this.syncReplace(true);
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+        this.show([]);
+        this.status('Search failed', true);
+      }
+    },
+    show(hits, index = 0) {
+      const make = (tag, cls, text = '') => Object.assign(document.createElement(tag), { className: cls, textContent: text });
+      const rows = [];
+      let file = null;
+      hits.forEach((hit, i) => {
+        if (hit.path !== file) {
+          file = hit.path;
+          const cut = file.lastIndexOf('/') + 1;
+          const head = make('div', 'search-file');
+          head.setAttribute('role', 'presentation');
+          head.append(make('span', 'dir', file.slice(0, cut)), file.slice(cut));
+          rows.push(head);
+        }
+        const row = make('a', 'search-hit');
+        row.id = 'search-hit-' + i;
+        row.tabIndex = -1;
+        row.setAttribute('role', 'option');
+        row.href = '/view/' + encPath(hit.path) + '?' + new URLSearchParams({ line: hit.line, find: hit.match });
+        const text = make('span', 'text');
+        let n = 0;
+        text.append(...hit.segments.flatMap(([found, part]) => {
+          if (!found) return [part];
+          return this.replacing ? [make('del', '', part), make('ins', '', hit.new[n++] ?? '')] : [make('mark', '', part)];
+        }));
+        row.hit = hit;
+        if (this.replacing) {
+          const tick = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true, tabIndex: -1 });
+          tick.setAttribute('aria-label', 'Replace on this line');
+          row.append(tick);
+        }
+        row.append(make('span', 'ln', hit.line), text);
+        rows.push(row);
+      });
+      this.list.replaceChildren(...rows);
+      this.list.scrollTop = 0;
+      this.select(Math.min(Math.max(index, 0), hits.length - 1));
+    },
+    select(index) {
+      const hits = this.hits;
+      hits[this.index]?.removeAttribute('aria-selected');
+      this.index = index;
+      const row = hits[index];
+      if (!row) { this.input.removeAttribute('aria-activedescendant'); return; }
+      row.setAttribute('aria-selected', 'true');
+      this.input.setAttribute('aria-activedescendant', row.id);
+      row.scrollIntoView({ block: 'nearest' });
+    },
+    move(by) {
+      const last = this.hits.length - 1;
+      if (last >= 0) this.select(Math.min(Math.max(this.index + by, 0), last));
+    },
+    // Ticks or unticks a line: only ticked ones are replaced.
+    leaveOut(row) {
+      const out = row.classList.toggle('left-out');
+      $('input', row).checked = !out;
+      this.syncReplace(true);
+    },
+    key(e) {
+      if (e.isComposing) return;
+      // Buttons keep their own keys.
+      if (e.key === 'Enter' && e.target.closest('button')) return;
+      const ctrl = e.ctrlKey && !e.metaKey && !e.altKey;
+      if (e.key === 'ArrowDown' || (ctrl && (e.key === 'j' || e.key === 'n'))) this.move(1);
+      else if (e.key === 'ArrowUp' || (ctrl && (e.key === 'k' || e.key === 'p'))) this.move(-1);
+      else if (e.key === 'PageDown') this.move(10);
+      else if (e.key === 'PageUp') this.move(-10);
+      else if (e.key === 'Enter') this.hits[this.index]?.click();
+      else if (e.altKey && e.code === 'KeyR') this.toggleRegex();
+      else if (e.altKey && e.code === 'KeyH') this.toggleReplace();
+      else if (e.altKey && e.code === 'KeyX' && this.replacing) { if (this.hits[this.index]) { this.leaveOut(this.hits[this.index]); this.move(1); } }
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    },
+  };
+
+  // The range of the `n`th line (from 0) of an element's text.
+  function lineRange(el, n) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let started = false;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      let at = 0;
+      while (!started && n > 0) {
+        const nl = node.data.indexOf('\n', at);
+        if (nl < 0) break;
+        at = nl + 1;
+        n--;
+      }
+      if (!started && n > 0) continue;
+      if (!started) { range.setStart(node, at); started = true; }
+      const end = node.data.indexOf('\n', at);
+      range.setEnd(node, end < 0 ? node.length : end);
+      if (end >= 0) break;
+    }
+    return started ? range : null;
+  }
+
+  // The first place in `scope` (a range) that reads `text`, even when it is
+  // spread over several elements.
+  function findText(scope, text) {
+    const root = scope.commonAncestorContainer;
+    const nodes = [];
+    if (root.nodeType === Node.TEXT_NODE) nodes.push(root);
+    else {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) if (scope.intersectsNode(n)) nodes.push(n);
+    }
+    const parts = nodes.map((n) => n.data.slice(
+      n === scope.startContainer ? scope.startOffset : 0, n === scope.endContainer ? scope.endOffset : n.length));
+    const start = parts.join('').indexOf(text);
+    if (!text || start < 0) return null;
+    const range = document.createRange();
+    let at = 0;
+    nodes.forEach((n, i) => {
+      const from = n === scope.startContainer ? scope.startOffset : 0;
+      const next = at + parts[i].length;
+      if (start >= at && start < next) range.setStart(n, from + start - at);
+      if (start + text.length > at && start + text.length <= next) range.setEnd(n, from + start + text.length - at);
+      at = next;
+    });
+    return range;
+  }
+
+  // Opened from a search result (`?line=N&find=text`): highlight the match
+  // and, unless the reader has moved on, bring it into view.
+  function showFound(scroll) {
+    const marks = window.Highlight && CSS.highlights;
+    marks?.delete('found');
+    marks?.delete('found-line');
+    const params = new URLSearchParams(location.search);
+    const line = Number(params.get('line')) - 1;
+    if (!(line >= 0) || body.dataset.format === 'diff') return;
+    const text = params.get('find') || '';
+    let row = null;
+    let target = null;
+    if (body.classList.contains('view-source')) {
+      row = lineRange($('#source-code'), line);
+    } else if ($('.file-view')) {
+      row = lineRange($('.file-view pre code'), line);
+    } else {
+      target = $('#line-target');
+      if (!target) return;
+      const block = target.nextElementSibling;
+      const code = block?.matches('pre, .codeblock') && $('code', block);
+      // Lines of a fenced block start after its opening fence.
+      if (code) row = lineRange(code, Math.max(line - Number(target.dataset.line) - 1, 0));
+    }
+    let found = null;
+    if (row) {
+      found = findText(row, text);
+      marks?.set('found-line', new Highlight(row));
+    } else if (target) {
+      const rest = document.createRange();
+      rest.setStartAfter(target);
+      const block = target.closest('p, li, h1, h2, h3, h4, h5, h6, tr, blockquote') || target.parentElement;
+      rest.setEnd(block, block.childNodes.length);
+      found = findText(rest, text);
+    }
+    if (found) marks?.set('found', new Highlight(found));
+    if (!scroll) return;
+    const at = found || row || target;
+    if (!at) return;
+    const scroller = $('#scroller');
+    const view = scroller.getBoundingClientRect();
+    const top = at.getBoundingClientRect().top - view.top - view.height * 0.35;
+    scroller.scrollTo({ top: scroller.scrollTop + top, behavior: 'instant' });
+  }
+
   // ── Events ──────────────────────────────────────────────────────────────
   document.addEventListener('click', (e) => {
     const act = e.target.closest('[data-action]');
     if (act) {
       const a = act.dataset.action;
       if (a === 'sidebar') toggleSidebar();
+      else if (a === 'search') { if (narrow()) toggleSidebar(false); finder.open(); }
       else if (a === 'theme') toggleTheme();
       else if (a === 'source') toggleSource();
       else if (a === 'edit') editor.toggle();
@@ -654,6 +927,7 @@
     const href = link.getAttribute('href');
     if (href.startsWith('/view/') || href.startsWith('/diff/') || href === '/changes' || href === '/') {
       e.preventDefault();
+      if (finder.dialog.open) finder.dialog.close();
       navigate(link.matches('.tree-file') ? keepDiff(href) : href);
     }
   });
@@ -672,6 +946,23 @@
       filter.blur();
     }
   });
+
+  finder.input.addEventListener('input', () => finder.queue());
+  $('#replace-input').addEventListener('input', () => finder.queue());
+  $('#replace-toggle').addEventListener('click', () => finder.toggleReplace());
+  $('#replace-all').addEventListener('click', () => finder.replaceAll());
+  // A checkbox inside the link must not open it. The browser reverts the box
+  // after a cancelled click, so it is set once that is over.
+  finder.list.addEventListener('click', (e) => {
+    if (!e.target.matches('input')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setTimeout(() => finder.leaveOut(e.target.closest('.search-hit')));
+  });
+  finder.dialog.addEventListener('keydown', (e) => finder.key(e));
+  // A click on the backdrop lands on the dialog itself.
+  finder.dialog.addEventListener('click', (e) => { if (e.target === finder.dialog) finder.dialog.close(); });
+  $('#search-regex').addEventListener('click', () => finder.toggleRegex());
 
   const input = editor.input;
   input.addEventListener('input', () => editor.changed());
@@ -692,6 +983,8 @@
   window.addEventListener('keydown', (e) => {
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); editor.save(); return; }
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'f') { e.preventDefault(); finder.open(); return; }
+    if (finder.dialog.open) return;
     if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); if (narrow()) toggleSidebar(true); filter.focus(); filter.select(); return; }
     if (e.key === 'Escape') {
       if (!$('.menu-list', exportMenu.el).hidden) exportMenu.toggle(false);
@@ -702,6 +995,8 @@
     switch (e.key) {
       case '/': e.preventDefault(); if (narrow()) toggleSidebar(true); filter.focus(); break;
       case '\\': e.preventDefault(); toggleSidebar(); break;
+      case 'f': e.preventDefault(); finder.open(); break;
+      case 'h': e.preventDefault(); finder.open(true); break;
       case 'e': e.preventDefault(); editor.toggle(); break;
       case 'r': toggleSource(); break;
       case 't': toggleTheme(); break;
@@ -724,9 +1019,14 @@
   setTheme(currentTheme(), false);
   syncChrome();
   markActive();
-  enhance();
+  // A page opened at a search result shows it, again once everything above it
+  // has its final height, unless the reader has scrolled meanwhile.
+  let moved = false;
+  for (const type of ['wheel', 'touchmove', 'keydown']) window.addEventListener(type, () => { moved = true; }, { once: true, passive: true });
+  const start = () => enhance().then(() => showFound(!moved));
+  start();
   connectLive();
   // Re-run once the deferred libraries (KaTeX, Mermaid, highlight.js) load.
-  if (document.readyState === 'complete') enhance();
-  else window.addEventListener('load', () => enhance());
+  if (document.readyState === 'complete') start();
+  else window.addEventListener('load', start);
 })();

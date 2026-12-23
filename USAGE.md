@@ -2,7 +2,7 @@
 
 Everything Rivas can do, in detail. For a quick overview see the [README](./README.md).
 
-- [Editing](#editing): [code structure](#code-structure-rust-python-javascript-typescript), [Space menu](#the-space-menu), [explorer](#explorer)
+- [Editing](#editing): [code structure](#code-structure-rust-python-javascript-typescript), [Space menu](#the-space-menu), [explorer](#explorer), [search in files](#searching-in-files)
 - [CLI options](#cli-options)
 - [Folders](#opening-folders-and-file-tree), [browser preview](#serving-in-the-browser), [diffs](#comparing-versions-diff), [export](#exporting-markdown), [other files](#viewing-other-files)
 - [Themes](#themes), [math modes](#math-modes), [graphic sizes](#adjusting-graphic-sizes)
@@ -50,9 +50,10 @@ group; `Backspace` goes back a level and `Esc` closes the menu.
 |---|---|
 | `Space Space` | Find file |
 | `Space e` | Explorer: show, focus or hide |
-| `Space /` | Search the document |
+| `Space /` | Search in all files |
 | `Space w` | Save |
 | `Space f …` | File: `f` find, `e` explorer, `w` save, `b` open in browser, `x h` / `x p` export HTML / PDF |
+| `Space s …` | Search: `g` in all files, `r` search and replace, `b` in this document (also `/`), `R` resume the last search |
 | `Space d …` | Diff: `d` HEAD → editor, `u` unsaved edits, `w` not staged, `s` staged, `h` HEAD → working tree, `r` a revision…, `f` another file… |
 | `Space u …` | UI: `t` next theme, `m` math mode, `h` show / hide hidden files, `+` / `-` graphics size |
 | `Space q …` | Quit: `q` quit, `w` save and quit, `!` quit without saving |
@@ -75,6 +76,53 @@ explorer has focus.
   and puts a `•` on folders with changes inside.
 - Pressing `\` again from the document refocuses the explorer; from the
   explorer it hides it.
+
+### Searching in files
+
+`Space /` (or `Space s g`) searches the contents of every file in the folder
+Rivas was opened in, like LazyVim's grep. Matches appear as you type, grouped
+by file, with a preview of the selected one below.
+
+| Key | Action |
+|---|---|
+| `↑` `↓` (or `Ctrl-k` `Ctrl-j`) | Choose a match |
+| `Ctrl-u` / `Ctrl-d` | Move half a page |
+| `Enter` | Open the file with the cursor on the match; `n` / `N` go on from there |
+| `Ctrl-r` | Regular expression ⇄ plain text |
+| `Ctrl-w` | Delete the last word |
+| `Tab` | Replace the matches, see below |
+| `Esc` | Close |
+
+- `Space s R` brings back the last search with the same match selected.
+- A lowercase search finds any case; a capital letter makes it exact.
+- Unsaved edits in the open file are searched too.
+- Skipped are files excluded by `.gitignore`, build folders such as
+  `node_modules` and `target`, binaries, files over 8 MB, and hidden files
+  (unless shown with `Space u h`).
+
+In the browser, press `f` or `Ctrl/⌘+Shift+F`, or click *Search in files*.
+Opening a match scrolls to it and highlights it.
+
+#### Search and replace
+
+`Space s r` adds a second field for the new text (`Tab` switches between the
+two). The list shows every change before it is made.
+
+| Key | Action |
+|---|---|
+| `Ctrl-x` | Leave the selected line out, or take it back in |
+| `Ctrl-s`, then `y` | Replace all listed matches |
+
+- With a regular expression, `$1` or `${name}` in the new text insert groups.
+  Write `${1}st` when a letter, digit or `_` follows.
+- An empty field deletes the matches.
+- A file that changed after it was searched is skipped, and you are told.
+- The open file is changed in the editor, where `u` undoes it, and saved
+  unless it had unsaved edits. Other files are changed on disk, **without
+  undo**: commit first if you may want to go back.
+
+In the browser, press `h` or the *Replace* button in the search dialog. Untick
+the lines to leave out, then press *Replace all*.
 
 ## CLI Options
 
@@ -136,6 +184,7 @@ Press `:` in Normal mode and type `:serve` or `:browser`. Rivas will start the b
 
 **Browser Features:**
 - **Sidebar File Explorer**: Collapsible folder tree with instant filtering (`/` or `Ctrl/⌘+K`); `\` shows or hides it.
+- **Search in Files**: Press `f` to search the contents of every file; see [Searching in files](#searching-in-files).
 - **Live Reload (SSE)**: Automatically reloads whenever any Markdown file is edited and saved. Scroll position is preserved across reloads.
 - **Rich Rendering**: KaTeX math ($...$ and $$...$$), Mermaid diagrams, GitHub-flavored tables, task lists, and relative image resolution.
 - **Light & Dark**: Follows your system setting; toggle with `t` or the header button.

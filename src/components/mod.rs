@@ -12,6 +12,8 @@ pub mod editor;
 pub mod file_tree;
 /// Footnote definition rendering with dim label marker.
 pub mod footnote_block;
+/// Searching the contents of all files in the workspace.
+pub mod grep_view;
 /// ATX heading rendering (h1–h6) with optional icons.
 pub mod heading;
 /// Keyboard shortcut reference overlay (F1 / `:help`).

@@ -7,6 +7,7 @@ use iocraft::prelude::*;
 use crate::components::blocks_renderer::BlocksRenderer;
 use crate::components::editor::{Buffer, EditorState, Mode, handle_key};
 use crate::components::diff_view::{self, DiffState, Outcome as DiffOutcome, Pick};
+use crate::components::grep_view::{self, GrepState, Outcome as GrepOutcome};
 use crate::components::help::HelpOverlay;
 use crate::components::image::Image;
 use crate::components::leader::DiffPreset;
@@ -19,6 +20,7 @@ use crate::components::scroll::{
 use crate::document::model::Block;
 use crate::document::parser::{parse_markdown, update_markdown};
 use crate::document::source::{CHUNK_LINES, with_highlighter};
+use crate::search::{Hit, Replaced, Replacement, replace_in_file};
 use crate::theme;
 
 /// Properties for the [`Document`] component.
@@ -230,7 +232,25 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     let show_help = hooks.use_state(|| false);
     // The diff view, shown in place of the document while open.
     let diff = hooks.use_ref(|| None::<DiffState>);
-    // Where the document was scrolled when the diff view replaced it.
+    // The last workspace search, and whether its view is open. It covers the
+    // document (or the diff view) while it is.
+    let grep = hooks.use_ref(|| None::<GrepState>);
+    let grep_open = hooks.use_state(|| false);
+    // The match to put the cursor on once its file is shown.
+    let grep_target = hooks.use_ref(|| None::<Hit>);
+    hooks.use_future({
+        let mut grep = grep.clone();
+        let mut tick = tick.clone();
+        async move {
+            loop {
+                smol::Timer::after(Duration::from_millis(40)).await;
+                if grep_open.get() && grep.write().as_mut().is_some_and(|g| g.poll()) {
+                    tick.set(tick.get().wrapping_add(1));
+                }
+            }
+        }
+    });
+    // Where the document was scrolled when one of these views replaced it.
     let diff_return_scroll = hooks.use_ref(|| None::<i32>);
     // Opening another file while comparing keeps the diff view, on that file.
     let retargeted = diff
@@ -251,8 +271,9 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         let mut back = diff_return_scroll.clone();
         back.set(None);
     }
-    if diff.read().is_some() {
-        // The document's scroll view unmounts while the diff is shown: drop
+    let covered = diff.read().is_some() || grep_open.get();
+    if covered {
+        // The document's scroll view unmounts while it is covered: drop
         // the handle's link to it (its state dies with it), remembering the
         // offset to restore when the document comes back.
         if diff_return_scroll.get().is_none() && scroll_handle.read().content_height() > 0 {
@@ -271,9 +292,9 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         {
             let mut back = diff_return_scroll.clone();
             let mut handle = scroll_handle.clone();
-            let open = diff.read().is_some();
+            let mut tick = tick.clone();
             move || {
-                if open {
+                if covered {
                     return;
                 }
                 if let Some(off) = back.get() {
@@ -281,11 +302,48 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     if handle.read().content_height() as i32 > off {
                         handle.write().scroll_to(off);
                         back.set(None);
+                        tick.set(tick.get().wrapping_add(1));
                     }
                 }
             }
         },
-        (diff.read().is_some(), scroll_handle.read().content_height()),
+        (covered, scroll_handle.read().content_height()),
+    );
+    // Go to the chosen match once its file is loaded and laid out. Moving the
+    // cursor scrolls the document to it.
+    hooks.use_effect(
+        {
+            let mut target = grep_target.clone();
+            let mut editor_state = editor_state.clone();
+            let mut tick = tick.clone();
+            let cursor_offset = props.cursor_offset.clone();
+            let file = props.file_path.clone();
+            let laid_out = !covered && scroll_handle.read().content_height() > 0;
+            let scrolled_back = diff_return_scroll.get().is_none();
+            move || {
+                if !laid_out || !scrolled_back || target.read().is_none() {
+                    return;
+                }
+                let file = std::fs::canonicalize(&file).unwrap_or(file);
+                if target.read().as_ref().is_none_or(|t| t.path != file) {
+                    return;
+                }
+                if let (Some(hit), Some(s)) = (target.write().take(), editor_state.write().as_mut()) {
+                    s.go_to_match(hit.line, hit.col, hit.matched);
+                    if let Some(mut offset) = cursor_offset {
+                        offset.set(s.absolute_byte_offset());
+                    }
+                }
+                tick.set(tick.get().wrapping_add(1));
+            }
+        },
+        (
+            covered,
+            tick.get(),
+            content_rev,
+            props.file_path.clone(),
+            scroll_handle.read().content_height(),
+        ),
     );
     // Whether the explorer (rather than the document) receives keys.
     let tree_focus = hooks.use_state(|| props.initial_show_tree.unwrap_or(false));
@@ -386,6 +444,9 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         let mut show_help = show_help.clone();
         let mut diff = diff.clone();
         let mut diff_return_scroll = diff_return_scroll.clone();
+        let mut grep = grep.clone();
+        let mut grep_open = grep_open.clone();
+        let mut grep_target = grep_target.clone();
         let diff_file = props.file_path.clone();
         let mut tree_focus = tree_focus.clone();
         let mut leader = leader.clone();
@@ -434,6 +495,46 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             }
             if code == KeyCode::F(1) {
                 show_help.set(true);
+                tick.set(tick.get().wrapping_add(1));
+                return;
+            }
+
+            // ── Workspace search ───────────────────────────────────────────
+            // While open it takes every key.
+            if grep_open.get() {
+                let pane_h = vh.unwrap_or(24).saturating_sub(1);
+                let outcome = grep.write().as_mut().map(|g| g.handle_key(code, ctrl, pane_h));
+                match outcome {
+                    Some(GrepOutcome::Stay) => {}
+                    Some(GrepOutcome::Open(hit)) => {
+                        grep_open.set(false);
+                        *diff.write() = None;
+                        if hit.path != current_file {
+                            // The remembered offset belongs to this file.
+                            diff_return_scroll.set(None);
+                            if let Some(handler) = &on_open_file {
+                                handler(hit.path.clone());
+                            }
+                        }
+                        grep_target.set(Some(hit));
+                    }
+                    Some(GrepOutcome::Replace(with, hits)) => {
+                        let mut done = Replaced::default();
+                        let mut open = None;
+                        if let Some(s) = editor_state.write().as_mut() {
+                            done = replace_hits(&hits, &with, &current_file, s);
+                            open = current_file.is_file().then(|| (current_file.clone(), s.buf.to_text()));
+                            on_change(s.text());
+                            if let Some(mut offset) = cursor_offset.clone() {
+                                offset.set(s.absolute_byte_offset());
+                            }
+                        }
+                        if let Some(g) = grep.write().as_mut() {
+                            g.replaced(!done.incomplete(), done.summary(), open);
+                        }
+                    }
+                    _ => grep_open.set(false),
+                }
                 tick.set(tick.get().wrapping_add(1));
                 return;
             }
@@ -606,6 +707,20 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                         if let Some(handler) = &on_app_action {
                             handler(action);
                         }
+                    }
+                    LeaderAction::Grep | LeaderAction::Replace | LeaderAction::GrepResume => {
+                        let dir = tree_base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+                        let text = editor_state.read().as_ref().map(|s| s.buf.to_text()).unwrap_or_default();
+                        let (root, open) = grep_view::scope_of(&dir, &diff_file, text);
+                        let mut last = grep.write();
+                        match last.as_mut() {
+                            Some(g) if action == LeaderAction::GrepResume => g.resume(open),
+                            _ if action == LeaderAction::Replace => *last = Some(GrepState::replacing(root, open)),
+                            _ => *last = Some(GrepState::new(root, open)),
+                        }
+                        grep_target.set(None);
+                        grep_open.set(true);
+                        tree_focus.set(false);
                     }
                     LeaderAction::Search => {
                         tree_focus.set(false);
@@ -960,26 +1075,28 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         (current_mode.label(), current_mode.color())
     };
     let leader_path = leader.read().clone();
-    // The diff view replaces the document pane while open.
+    // The search and diff views replace the document pane while open.
+    let grep_pane = grep.read().as_ref().filter(|_| grep_open.get()).map(|g| {
+        (grep_view::view(g, pane_w, content_vh.unwrap_or(24)), (g.status_color(), g.status()))
+    });
+    let (grep_pane, grep_status) = grep_pane.unzip();
     let diff_pane = {
         let guard = diff.read();
         guard.as_ref().map(|d| diff_view::view(d, pane_w, content_vh.unwrap_or(24)))
     };
     let diff_status = diff.read().as_ref().map(|d| d.status());
     let (mode_label, mode_color) = if diff_status.is_some() { ("DIFF", theme::magenta()) } else { (mode_label, mode_color) };
-    let message = match &diff_status {
-        Some(text) => Some((theme::muted(), text.clone())),
-        None => message,
-    };
+    let (mode_label, mode_color) = if grep_open.get() { ("SEARCH", theme::yellow()) } else { (mode_label, mode_color) };
+    let message = grep_status.or(diff_status.clone().map(|text| (theme::muted(), text))).or(message);
     let command_line = match current_mode {
         Mode::Command => Some(format!(":{}", current_cmd)),
         Mode::Search { .. } => Some(current_cmd.clone()),
         _ => None,
     };
 
-    // The diff view replaces the document while open; the document (and its
+    // These views replace the document while open; the document (and its
     // terminal graphics) unmounts meanwhile so no image shows through.
-    let main_pane = match diff_pane {
+    let main_pane = match grep_pane.or(diff_pane) {
         Some(pane) => pane,
         None if is_picture => {
             // Absolute, so it is not resolved against the file's own folder.
@@ -1113,6 +1230,31 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         }.into_any()))
     }
     }
+}
+
+/// Replaces the matches on the lines `hits` lists. The file open in the editor
+/// is changed there, where it can be undone, and saved unless it has other
+/// unsaved edits.
+fn replace_hits(hits: &[Hit], with: &Replacement, open: &std::path::Path, editor: &mut EditorState) -> Replaced {
+    let mut done = Replaced::default();
+    for hits in hits.chunk_by(|a, b| a.path == b.path) {
+        let path = &hits[0].path;
+        let lines: Vec<_> = hits.iter().map(|h| (h.line, h.check)).collect();
+        let outcome = if path == open {
+            let saved = std::fs::read_to_string(path).is_ok_and(|disk| editor.buf.matches(&disk));
+            editor.replace_lines(&lines, with).and_then(|count| {
+                if saved {
+                    std::fs::write(path, editor.buf.to_text()).map_err(|e| e.to_string())?;
+                    editor.modified = false;
+                }
+                Ok(count)
+            })
+        } else {
+            replace_in_file(path, &lines, with)
+        };
+        done.add(&hits[0].rel, outcome);
+    }
+    done
 }
 
 /// Opens the diff view on one of the `Space d` comparisons.
@@ -1310,6 +1452,33 @@ mod tests {
         }
         .to_string();
         pane.lines().position(|l| l.contains('└')).unwrap() - 1
+    }
+
+    #[test]
+    fn replacing_goes_through_the_editor_for_the_open_file() {
+        let dir = std::env::temp_dir().join(format!("rivas_replace_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+        let with = Replacement::new("cat", false, "dog").unwrap();
+        let read = |p| std::fs::read_to_string(p).unwrap();
+        for unsaved in [false, true] {
+            std::fs::write(&a, "cat\n").unwrap();
+            std::fs::write(&b, "cat\n").unwrap();
+            let mut s = EditorState::new(a.to_string_lossy().into(), if unsaved { "new\ncat\n" } else { "cat\n" });
+            let open = Some((a.clone(), s.buf.to_text()));
+            let scope = crate::search::Scope { root: &dir, hidden: false, limit: 9, open, replace: None };
+            let found = crate::search::run(&scope, &crate::search::compile("cat", false).unwrap(), || false, |_| {});
+            let done = replace_hits(&found.unwrap().hits, &with, &a, &mut s);
+            assert_eq!(done.summary(), "Replaced 2 matches in 2 files");
+            assert_eq!(read(&b), "dog\n");
+            // Other unsaved edits are not written behind the user's back.
+            assert_eq!(read(&a), if unsaved { "cat\n" } else { "dog\n" });
+            assert_eq!(s.modified, unsaved);
+            assert_eq!(s.buf.to_text(), if unsaved { "new\ndog\n" } else { "dog\n" });
+            s.undo();
+            assert!(s.buf.to_text().ends_with("cat\n") && s.modified);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

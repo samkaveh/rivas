@@ -178,14 +178,59 @@ pub fn render_code_to_html(text: &str, rel_path: &str) -> String {
 /// Renders markdown source into HTML with pulldown-cmark, rewriting relative image
 /// URLs to `/raw/...` and relative `.md` links to `/view/...`, and handling math tags.
 pub fn render_markdown_to_html(markdown: &str, current_file_rel: &str) -> String {
+    render_markdown_at_line(markdown, current_file_rel, None)
+}
+
+/// [`render_markdown_to_html`] with an empty `#line-target` element where the
+/// 0-based source `line` ended up, so the page can scroll there. Its
+/// `data-line` is the line it actually marks: a code block is marked as a
+/// whole, at its first line.
+pub fn render_markdown_at_line(markdown: &str, current_file_rel: &str, line: Option<usize>) -> String {
     let cur_parent = Path::new(current_file_rel)
         .parent()
         .unwrap_or_else(|| Path::new(""));
     render_markdown_with(
         markdown,
+        line,
         |url| rewrite_image_url(url, cur_parent),
         |url| rewrite_link_url(url, cur_parent),
     )
+}
+
+/// The place in `events` where a marker for the 0-based source `line` can go
+/// without breaking the HTML around it, and the line that place is on.
+fn line_target(markdown: &str, events: &[(Event, std::ops::Range<usize>)], line: usize) -> Option<(usize, usize)> {
+    use pulldown_cmark::TagEnd;
+    // The first piece of the line, so that all of its text follows the marker.
+    let mut best: Option<(usize, usize)> = None;
+    let (mut row, mut counted) = (0, 0);
+    // Text in code blocks and in image descriptions cannot hold elements.
+    let mut verbatim = 0usize;
+    for (i, (event, range)) in events.iter().enumerate() {
+        let fits = match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Image { .. }) => {
+                verbatim += 1;
+                verbatim == 1
+            }
+            Event::End(TagEnd::CodeBlock | TagEnd::HtmlBlock | TagEnd::Image) => {
+                verbatim = verbatim.saturating_sub(1);
+                false
+            }
+            Event::Text(_) | Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) | Event::Rule => verbatim == 0,
+            _ => false,
+        };
+        if range.start > counted {
+            row += markdown[counted..range.start].matches('\n').count();
+            counted = range.start;
+        }
+        if row > line {
+            break;
+        }
+        if fits && best.is_none_or(|(_, at)| row > at) {
+            best = Some((i, row));
+        }
+    }
+    best
 }
 
 /// Renders markdown to HTML, passing every image and link destination through
@@ -193,6 +238,7 @@ pub fn render_markdown_to_html(markdown: &str, current_file_rel: &str) -> String
 /// inlines images instead).
 pub fn render_markdown_with(
     markdown: &str,
+    line: Option<usize>,
     image_url: impl Fn(&str) -> String,
     link_url: impl Fn(&str) -> String,
 ) -> String {
@@ -205,10 +251,16 @@ pub fn render_markdown_with(
         | Options::ENABLE_GFM;
 
     let parser = Parser::new_ext(markdown, options);
+    let events: Vec<_> = parser.into_offset_iter().collect();
+    let target = line.and_then(|line| line_target(markdown, &events, line));
 
     let mut transformed_events = Vec::new();
 
-    for event in parser {
+    for (i, (event, _)) in events.into_iter().enumerate() {
+        if let Some((_, line)) = target.filter(|(at, _)| *at == i) {
+            let marker = format!(r#"<span id="line-target" data-line="{line}"></span>"#);
+            transformed_events.push(Event::InlineHtml(marker.into()));
+        }
         match event {
             Event::Start(Tag::Image {
                 link_type,
@@ -359,6 +411,29 @@ mod tests {
         assert!(html.contains("<h1>Hello World</h1>"));
         assert!(html.contains("<strong>bold</strong>"));
         assert!(html.contains("<em>italic</em>"));
+    }
+
+    #[test]
+    fn marks_the_place_of_a_source_line() {
+        let md = "# Title\n\none\ntwo ![a\nb](x.png)\n\n| h |\n|---|\n| cell |\n\n```rs\nlet a;\nlet b;\n```\n\n- item **b** `c`\n";
+        let at = |line| render_markdown_at_line(md, "a.md", Some(line));
+        let mark = |line| format!(r#"<span id="line-target" data-line="{line}"></span>"#);
+        for (line, expected) in [
+            (0, format!("<h1>{}Title", mark(0))),
+            (3, format!("one\n{}two <img", mark(3))),
+            (4, format!("one\n{}two <img", mark(3))),
+            (8, format!("<td>{}cell", mark(8))),
+            (12, format!("{}\n<pre>", mark(10))),
+            (15, format!("<li>{}item", mark(15))),
+            (99, format!("<li>{}item", mark(15))),
+        ] {
+            assert!(at(line).contains(&expected), "line {line}: {}", at(line));
+            // Apart from the marker (on its own line before a block) nothing changes.
+            let marked = expected.split('"').nth(3).unwrap().parse().unwrap();
+            let unmarked = at(line).replace(&mark(marked), "").replace("\n\n<pre>", "\n<pre>");
+            assert_eq!(unmarked, render_markdown_to_html(md, "a.md"));
+        }
+        assert!(!render_markdown_at_line("", "a.md", Some(0)).contains("line-target"));
     }
 
     #[test]
