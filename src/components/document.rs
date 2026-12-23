@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use iocraft::prelude::*;
 
@@ -6,6 +8,7 @@ use crate::components::blocks_renderer::BlocksRenderer;
 use crate::components::editor::{Buffer, EditorState, Mode, handle_key};
 use crate::components::diff_view::{self, DiffState, Outcome as DiffOutcome, Pick};
 use crate::components::help::HelpOverlay;
+use crate::components::image::Image;
 use crate::components::leader::DiffPreset;
 use crate::diff::Side;
 use crate::components::leader::{self, LeaderAction, LeaderMenu, Step};
@@ -13,17 +16,16 @@ use crate::components::file_tree::{FileNode, FileTreePanel, tree_rows};
 use crate::components::scroll::{
     ScrollDelta, ScrollIntent, Viewport, intent_from_key, scroll_delta,
 };
-use crate::debug;
-use crate::document::cache::ParseCache;
-use crate::document::parser::parse_markdown;
-use crate::document::source::parse_source;
+use crate::document::model::Block;
+use crate::document::parser::{parse_markdown, update_markdown};
+use crate::document::source::{CHUNK_LINES, with_highlighter};
 use crate::theme;
 
 /// Properties for the [`Document`] component.
 #[derive(Default, Props)]
 pub struct DocumentProps {
     /// The Markdown source text to render.
-    pub content: String,
+    pub content: Arc<String>,
     /// File path for resolving relative image/link URLs.
     pub file_path: PathBuf,
     /// Base directory for the workspace / file tree.
@@ -34,18 +36,10 @@ pub struct DocumentProps {
     pub viewport_height: Option<u32>,
     /// Width of the visible viewport in columns (for line wrapping).
     pub viewport_width: Option<u32>,
-    /// `true` to enable keyboard navigation (scrolling, editing).
-    pub keyboard_navigation: Option<bool>,
-    /// Reference to scroll a specific element into view (e.g., a link target).
-    pub follow_ref: Option<Ref<usize>>,
     /// Reference to the cursor byte offset for editor cursor rendering.
     pub cursor_offset: Option<Ref<usize>>,
-    /// `true` to enable debug overlay rendering.
-    pub debug: bool,
-    /// `true` to render inline debug annotations.
-    pub debug_annotations: bool,
     /// Callback fired when the buffer content changes (for auto-save, etc.).
-    pub on_change: Handler<String>,
+    pub on_change: Handler<Arc<String>>,
     /// Callback fired when the user requests quit (`:q`, `ZZ`, Ctrl-C).
     pub on_quit: Handler<()>,
     /// Callback fired when a file is selected in the sidebar file tree.
@@ -100,25 +94,19 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     let cursor_row_col = state_guard.as_ref().and_then(|s| Some((s.row, s.col)));
     let is_modified = state_guard.as_ref().map(|s| s.modified).unwrap_or(false);
     let line_count = state_guard.as_ref().map(|s| s.buf.line_count()).unwrap_or(1);
-    let cursor_line_preview = state_guard.as_ref().and_then(|s| {
-        let (row, col) = (s.row, s.col);
-        let line = s.buf.line(row);
-        let byte = s.buf.byte_offset(row, col);
-        let before = &line[..byte.min(line.len())];
-        let (cursor_ch, after) = if col < s.buf.char_count(row) {
-            let c = line[byte..].chars().next()?;
-            let char_len = c.len_utf8();
-            let after_byte = (byte + char_len).min(line.len());
-            (c.to_string(), line[after_byte..].to_string())
-        } else {
-            (" ".to_string(), String::new())
-        };
-        Some((before.to_string(), cursor_ch, after))
-    });
     drop(state_guard);
 
     // To trigger re-renders on edit
     let tick = hooks.use_state(|| 0u64);
+
+    // Counts the versions of the content prop, so that noticing a new one does
+    // not take hashing the whole text on every frame.
+    let mut seen_content = hooks.use_ref(|| (0u64, content_prop.clone()));
+    if !Arc::ptr_eq(&seen_content.read().1, &content_prop) {
+        let rev = seen_content.read().0 + 1;
+        seen_content.set((rev, content_prop.clone()));
+    }
+    let content_rev = seen_content.read().0;
 
     // Keep editor state in sync with content prop if it changes externally
     hooks.use_effect(
@@ -128,59 +116,82 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             let path_str = props.file_path.to_string_lossy().to_string();
             move || {
                 if let Some(s) = editor_state.write().as_mut() {
+                    if s.filename != path_str {
+                        // The previous file was saved when this one opened.
+                        s.modified = false;
+                    }
                     s.filename = path_str.clone();
-                    if s.buf.to_text() != content {
+                    if !s.buf.matches(&content) {
                         s.buf = Buffer::new(&content);
                         s.structure = Default::default();
                     }
                 }
             }
         },
-        (content_prop.clone(), props.file_path.clone()),
+        (content_rev, props.file_path.clone()),
     );
 
-    // Use parse cache to memoize markdown parsing
-    let cache = hooks.use_ref(|| ParseCache::new());
-    // Source files: the highlighted chunks depend on the text, the grammar and
-    // the theme, so they get their own single-entry cache.
-    let source_cache = hooks.use_ref(|| None::<(u64, crate::document::model::Document)>);
-    let current_content = editor_state
-        .read()
-        .as_ref()
-        .map(|s| s.buf.to_text())
-        .unwrap_or_default();
+    // Pictures replace the text column; their buffer is empty and read-only.
+    let is_picture = crate::filetype::is_picture(&props.file_path);
+    let picture_size = hooks.use_memo(
+        || is_picture.then(|| image::image_dimensions(&props.file_path).ok()).flatten(),
+        props.file_path.clone(),
+    );
+
+    let scroll_handle = hooks.use_ref_default::<ScrollViewHandle>();
+    let current_content = editor_state.read().as_ref().map(|s| s.text()).unwrap_or_default();
+    // The parsed Markdown and the text it came from.
+    let mut parsed = hooks.use_ref(|| None::<(Arc<String>, Arc<Vec<Block>>)>);
+    // Source files are highlighted as far down as they are shown; the rest
+    // follows in short slices while nothing else is going on.
+    hooks.use_future(async {
+        loop {
+            let busy = with_highlighter(|h| h.is_pending());
+            smol::Timer::after(Duration::from_millis(if busy { 8 } else { 100 })).await;
+            if busy {
+                with_highlighter(|h| h.advance(usize::MAX, Some(Duration::from_millis(4))));
+            }
+        }
+    });
     let source_token = (props.file_path.is_file() && !crate::filetype::is_markdown(&props.file_path))
         .then(|| crate::filetype::syntect_token(&props.file_path));
-    let doc = if let Some(token) = &source_token {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        current_content.hash(&mut hasher);
-        token.hash(&mut hasher);
-        theme::index().hash(&mut hasher);
-        let key = hasher.finish();
-        let cached = source_cache
+    let blocks = if let Some(token) = &source_token {
+        let shown = {
+            let guard = editor_state.read();
+            let (row, folded) = guard.as_ref().map_or((0, 0), |s| {
+                (s.row, s.structure.folds.iter().map(|(a, b)| b - a).sum::<usize>())
+            });
+            let top = scroll_handle.read().scroll_offset().max(0) as usize;
+            // The renderer keeps two more screens below the visible one.
+            let bottom = top + 3 * props.viewport_height.unwrap_or(24) as usize + folded;
+            bottom.max(row) + 2 * CHUNK_LINES
+        };
+        with_highlighter(|h| {
+            h.set_text(&current_content, token);
+            h.advance(shown, None);
+            h.blocks()
+        })
+    } else {
+        let cached = parsed
             .read()
             .as_ref()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, d)| d.clone());
+            .filter(|(text, _)| Arc::ptr_eq(text, &current_content))
+            .map(|(_, blocks)| blocks.clone());
         cached.unwrap_or_else(|| {
-            let parsed = parse_source(&current_content, token);
-            let mut source_cache = source_cache.clone();
-            source_cache.set(Some((key, parsed.clone())));
-            parsed
+            let blocks = match parsed.write().take() {
+                Some((old, mut blocks)) => {
+                    update_markdown(Arc::make_mut(&mut blocks), &old, &current_content);
+                    blocks
+                }
+                None => Arc::new(parse_markdown(&current_content).blocks),
+            };
+            parsed.set(Some((current_content.clone(), blocks.clone())));
+            blocks
         })
-    } else if let Some(cached_doc) = cache.read().get(&current_content) {
-        cached_doc
-    } else {
-        let parsed = parse_markdown(&current_content);
-        cache.read().insert(&current_content, parsed.clone());
-        parsed
     };
 
     let vh = props.viewport_height;
     let vw = props.viewport_width;
-    let _keyboard_navigation = props.keyboard_navigation.unwrap_or(true);
-    let scroll_handle = hooks.use_ref_default::<ScrollViewHandle>();
     let mut pending_g = hooks.use_state(|| false);
     // `stick_to_bottom` is set when the user presses `G`/`End`. Because the
     // document's *measured* content height can still grow after that press
@@ -189,7 +200,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     // We re-pin to the bottom on every frame until the viewport is actually at
     // the measured bottom, then clear the intent.
     let mut stick_to_bottom = hooks.use_state(|| false);
-    let _follow_ref = props.follow_ref;
     let on_change = props.on_change.clone();
     let on_quit = props.on_quit.clone();
 
@@ -227,8 +237,14 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         .read()
         .as_ref()
         .filter(|d| d.file() != props.file_path && props.file_path.is_file())
-        .map(|d| d.retarget(&props.file_path, Some(props.content.clone())));
-    if let Some(next) = retargeted {
+        .map(|d| d.retarget(&props.file_path, Some(props.content.to_string())));
+    if is_picture && diff.read().is_some() {
+        // There are no lines to compare: show the picture instead.
+        let mut diff = diff.clone();
+        *diff.write() = None;
+        let mut back = diff_return_scroll.clone();
+        back.set(None);
+    } else if let Some(next) = retargeted {
         let mut diff = diff.clone();
         *diff.write() = Some(next);
         // The remembered scroll offset belonged to the previous file.
@@ -243,6 +259,11 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             let mut back = diff_return_scroll.clone();
             back.set(Some(scroll_handle.read().scroll_offset()));
         }
+        let mut handle = scroll_handle.clone();
+        *handle.write() = ScrollViewHandle::default();
+    }
+    if is_picture {
+        // Pictures have no scroll view either: drop the link to the old one.
         let mut handle = scroll_handle.clone();
         *handle.write() = ScrollViewHandle::default();
     }
@@ -340,14 +361,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                 let off = scroll_handle.read().scroll_offset();
                 let target = (content_h - vph).max(0);
                 let at_bottom = off >= target;
-                debug::log_event(&debug::DebugEvent::StickBottom {
-                    ts: debug::elapsed_ms(),
-                    active: stick_to_bottom.get(),
-                    content_h,
-                    off,
-                    target,
-                    repin: !at_bottom,
-                });
                 if at_bottom {
                     stick_to_bottom.set(false);
                 } else {
@@ -360,7 +373,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
 
     hooks.use_terminal_events({
         let mut scroll_handle = scroll_handle;
-        let _content = current_content.clone();
         let cursor_offset = props.cursor_offset.clone();
         let mut editor_state = editor_state.clone();
         let mut tick = tick.clone();
@@ -769,15 +781,15 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
             let mut changed = false;
             let mut rerender = false;
             if let Some(s) = editor_state.write().as_mut() {
-                let before = s.buf.to_text();
+                let before = s.text();
                 s.view_height = vh.unwrap_or(20) as usize;
                 s.view_width = vw.unwrap_or(80) as usize;
 
                 if handle_key(s, code, ctrl) {
                     quit = true;
                 }
-                let after = s.buf.to_text();
-                if before != after {
+                let after = s.text();
+                if !Arc::ptr_eq(&before, &after) {
                     changed = true;
                     on_change(after);
                 }
@@ -873,11 +885,6 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
 
             let new_scroll = scroll_handle.read().scroll_offset();
             if old_scroll != new_scroll {
-                debug::log_event(&debug::DebugEvent::Scroll {
-                    ts: debug::elapsed_ms(),
-                    old: old_scroll,
-                    new: new_scroll,
-                });
             }
         }
     });
@@ -905,7 +912,9 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
         .saturating_sub(if tree_open { TREE_WIDTH } else { 0 });
     // Text column: capped and centered; the scrollbar takes the last column.
     let usable = pane_w.saturating_sub(1);
-    let col_w = usable.saturating_sub(2 * MIN_SIDE).min(MAX_COLUMN).max(16);
+    // Pictures are not prose: they may use the whole pane.
+    let max_column = if is_picture { u32::MAX } else { MAX_COLUMN };
+    let col_w = usable.saturating_sub(2 * MIN_SIDE).min(max_column).max(16);
     let side = usable.saturating_sub(col_w);
     let pad_left = side / 2;
     let pad_right = side - pad_left;
@@ -926,7 +935,11 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     let display_name = display_path(&props.file_path, props.base_dir.as_deref());
     let (row, col) = cursor_row_col.unwrap_or((0, 0));
     let percent = if line_count <= 1 { 100 } else { (row * 100) / (line_count - 1) };
-    let position = format!("{}:{}", row + 1, col + 1);
+    let position = if is_picture {
+        picture_size.map(|(w, h)| format!("{w}×{h}")).unwrap_or_default()
+    } else {
+        format!("{}:{}  {percent}%", row + 1, col + 1)
+    };
     let message: Option<(Color, String)> = if current_mode == Mode::Command {
         None
     } else if let Some((ok, text)) = props.notice.clone() {
@@ -937,11 +950,12 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     } else {
         None
     };
-    let _ = &cursor_line_preview;
     let pending = props.pending_graphics;
     let explorer_focused = tree_open && tree_focus.get();
     let (mode_label, mode_color) = if explorer_focused && current_mode == Mode::Normal {
         ("EXPLORER", theme::cyan())
+    } else if is_picture && current_mode == Mode::Normal {
+        ("IMAGE", current_mode.color())
     } else {
         (current_mode.label(), current_mode.color())
     };
@@ -967,6 +981,30 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
     // terminal graphics) unmounts meanwhile so no image shows through.
     let main_pane = match diff_pane {
         Some(pane) => pane,
+        None if is_picture => {
+            // Absolute, so it is not resolved against the file's own folder.
+            let url = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+            let name = url.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            element! {
+                // Keyed by file, so each picture gets its own terminal graphic.
+                View(
+                    key: url.clone(),
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    padding_top: 1,
+                    overflow: Overflow::Hidden,
+                ) {
+                    Image(
+                        url: url.to_string_lossy().to_string(),
+                        file_path: file_path,
+                        alt: Some(format!("{name} (this terminal cannot display images)")),
+                        viewport: Some(Viewport::new(content_vh, column_vw, Some(0))),
+                    )
+                }
+            }
+            .into_any()
+        }
         None => element! {
             View(flex_grow: 1.0) {
                 ScrollView(
@@ -975,19 +1013,17 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     scrollbar_thumb_color: Some(theme::dark_grey()),
                     scrollbar_track_color: Some(theme::bg()),
                 ) {
-                    View(width: 100pct, flex_direction: FlexDirection::Column, padding_left: pad_left, padding_right: pad_right, padding_top: 1, padding_bottom: 2) {
+                    #(Some(page(pad_left, col_w, pad_right, element! {
                     BlocksRenderer(
-                        blocks: doc.blocks,
+                        blocks,
                         content: current_content,
                         file_path: file_path,
                         viewport: Some(Viewport::new(content_vh, column_vw, Some(scroll_handle.read().scroll_offset()))),
                         cursor_offset: props.cursor_offset.clone(),
                         editor_state: Some(editor_state.clone()),
                         scroll_handle: Some(scroll_handle.clone()),
-                        debug: props.debug,
-                        debug_annotations: props.debug_annotations,
                     )
-                    }
+                    }.into_any())))
                 }
             }
         }
@@ -1055,7 +1091,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                 }
             }.into_any()))
             View(padding_right: 2, flex_shrink: 0.0) {
-                Text(content: format!("{position}  {percent}%"), color: theme::muted(), wrap: TextWrap::NoWrap)
+                Text(content: position, color: theme::muted(), wrap: TextWrap::NoWrap)
             }
             View(padding_right: 1, flex_shrink: 0.0, flex_direction: FlexDirection::Row) {
                 Text(content: "Space", color: theme::fg(), weight: Weight::Bold)
@@ -1093,6 +1129,12 @@ fn open_diff(
         }
         return;
     }
+    if crate::filetype::is_picture(file) {
+        if let Some(s) = editor_state.write().as_mut() {
+            s.message = "E: Images cannot be compared".into();
+        }
+        return;
+    }
     let head = || Side::Rev { rev: "HEAD".into(), path: None };
     let (a, b) = match preset {
         DiffPreset::Default | DiffPreset::PickFrom | DiffPreset::OtherFile => DiffState::default_sides(file, buffer.is_some()),
@@ -1116,6 +1158,9 @@ fn command_sides(file: &std::path::Path, sides: &(Option<String>, Option<String>
     if file.is_dir() || file.as_os_str().is_empty() {
         return Err("E: Open a file to compare its versions".into());
     }
+    if crate::filetype::is_picture(file) {
+        return Err("E: Images cannot be compared".into());
+    }
     let parse = |spec: &str| Side::resolve(spec, file).ok_or_else(|| format!("E: Not a version to compare: {spec}"));
     match sides {
         (None, _) => Ok(DiffState::default_sides(file, true)),
@@ -1129,10 +1174,6 @@ fn adjust_graphics(delta: f32) {
     let next = crate::output::capabilities::graphics_scale() + delta;
     if crate::output::capabilities::set_graphics_scale(next) {
         crate::output::graphics_manager::refresh_graphics();
-        debug::log_event(&debug::DebugEvent::GraphicsScale {
-            ts: debug::elapsed_ms(),
-            scale: crate::output::capabilities::graphics_scale(),
-        });
     }
 }
 
@@ -1202,5 +1243,79 @@ fn display_path(file: &std::path::Path, base: Option<&std::path::Path>) -> Strin
     match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && text.starts_with(&home) => format!("~{}", &text[home.len()..]),
         _ => text,
+    }
+}
+
+/// The scrolled page: `content` in its text column between the side margins.
+///
+/// The widths are fixed, not flexible: the layout engine also measures flexible
+/// boxes at their narrowest, and if a picture or table makes that as wide as the
+/// real width, it reuses that height, with text wrapped at every word. The page
+/// would then scroll far past its end.
+fn page(
+    pad_left: u32,
+    col_w: u32,
+    pad_right: u32,
+    content: AnyElement<'static>,
+) -> AnyElement<'static> {
+    element! {
+        View(
+            width: pad_left + col_w + pad_right,
+            flex_shrink: 0.0,
+            flex_direction: FlexDirection::Column,
+            padding_left: pad_left,
+            padding_right: pad_right,
+            padding_top: 1,
+            padding_bottom: 2,
+        ) {
+            View(width: col_w, flex_shrink: 0.0, flex_direction: FlexDirection::Column) {
+                #(Some(content))
+            }
+        }
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Height the page gets inside a scroll pane, with a picture `width` wide.
+    fn page_height(width: u32) -> usize {
+        let lines = (0..10).map(|_| {
+            let words = (0..4).map(|_| element!(Text(content: "word ")));
+            element! {
+                View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap) { #(words) }
+            }
+        });
+        let content = element! {
+            View(flex_direction: FlexDirection::Column) {
+                #(lines)
+                View(flex_direction: FlexDirection::Column) {
+                    View(width, height: 20)
+                }
+            }
+        }
+        .into_any();
+        let pane = element! {
+            View(width: 118, height: 200) {
+                View(overflow: Overflow::Hidden, flex_grow: 1.0, height: 100pct) {
+                    View(position: Position::Absolute, top: 0, width: 100pct) {
+                        View(width: 100pct, border_style: BorderStyle::Single) {
+                            #(Some(page(11, 94, 11, content)))
+                        }
+                    }
+                }
+            }
+        }
+        .to_string();
+        pane.lines().position(|l| l.contains('└')).unwrap() - 1
+    }
+
+    #[test]
+    fn page_is_as_tall_as_its_content_next_to_wide_pictures() {
+        for width in [40, 90, 92, 93, 94] {
+            assert_eq!(page_height(width), 1 + 10 + 20 + 2, "picture {width} wide");
+        }
     }
 }

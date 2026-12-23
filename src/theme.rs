@@ -213,8 +213,6 @@ pub fn is_dark() -> bool {
 
 macro_rules! accessors {
     ($($fn:ident => $field:ident),* $(,)?) => {$(
-        // Not every palette accent has a dedicated consumer.
-        #[allow(dead_code)]
         pub fn $fn() -> Color {
             current().$field
         }
@@ -231,7 +229,6 @@ accessors! {
     orange => orange,
     yellow => yellow,
     green => green,
-    teal => teal,
     cyan => cyan,
     blue => blue,
     magenta => magenta,

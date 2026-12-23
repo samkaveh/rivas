@@ -6,7 +6,9 @@
 
 use std::path::Path;
 
-use tree_sitter::{Language, Node, Parser};
+use crate::document::source::common_ends;
+
+use tree_sitter::{InputEdit, Language, Node, Parser, Point, Tree};
 
 /// What kind of construct a [`Scope`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,8 @@ impl Scope {
 pub struct Outline {
     /// All scopes.
     pub scopes: Vec<Scope>,
+    /// The parse tree, to update instead of starting over after an edit.
+    tree: Option<Tree>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,22 +81,57 @@ impl Outline {
     /// Parses `text`, or returns `None` for unsupported languages. Syntax
     /// errors still yield the scopes that could be recognized.
     pub fn parse(text: &str, path: &Path) -> Option<Outline> {
+        Self::parse_with(text, path, None)
+    }
+
+    /// The outline of `text`, given that `self` is the outline of `old` in the
+    /// same language: only the part around the change is parsed again.
+    pub fn update(&self, old: &str, text: &str, path: &Path) -> Option<Outline> {
+        let tree = self.tree.clone().map(|mut tree| {
+            let (prefix, suffix) = common_ends(old.as_bytes(), text.as_bytes());
+            let point = |text: &str, at: usize| {
+                let before = &text.as_bytes()[..at];
+                let line = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                Point::new(before.iter().filter(|&&b| b == b'\n').count(), at - line)
+            };
+            let (old_end, new_end) = (old.len() - suffix, text.len() - suffix);
+            tree.edit(&InputEdit {
+                start_byte: prefix,
+                old_end_byte: old_end,
+                new_end_byte: new_end,
+                start_position: point(old, prefix),
+                old_end_position: point(old, old_end),
+                new_end_position: point(text, new_end),
+            });
+            tree
+        });
+        Self::parse_with(text, path, tree)
+    }
+
+    fn parse_with(text: &str, path: &Path, old: Option<Tree>) -> Option<Outline> {
         let (lang, grammar) = lang_of(path)?;
         let mut parser = Parser::new();
         parser.set_language(&grammar).ok()?;
-        let tree = parser.parse(text, None)?;
+        let tree = parser.parse(text, old.as_ref())?;
 
         let mut scopes = Vec::new();
         // Iterative walk: deeply nested files must not overflow the stack.
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
-            collect(lang, node, &mut scopes);
+        // Each node comes with the first line of its decorators, if any:
+        // `Node::parent` searches from the root, too slow to ask every node.
+        let mut stack = vec![(tree.root_node(), None)];
+        while let Some((node, decorated)) = stack.pop() {
+            // Scopes span several lines, so nothing inside one line matters.
+            if node.start_position().row == node.end_position().row {
+                continue;
+            }
+            collect(lang, node, decorated, &mut scopes);
+            let decorated = (node.kind() == "decorated_definition").then(|| node.start_position().row);
             let mut cursor = node.walk();
-            stack.extend(node.children(&mut cursor));
+            stack.extend(node.children(&mut cursor).map(|child| (child, decorated)));
         }
         scopes.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
         scopes.dedup_by_key(|s| (s.start, s.end));
-        Some(Outline { scopes })
+        Some(Outline { scopes, tree: Some(tree) })
     }
 
     /// The smallest scope containing `row`.
@@ -203,17 +242,14 @@ fn body_of<'a>(node: Node<'a>) -> Option<Node<'a>> {
         })
 }
 
-fn collect(lang: Lang, node: Node, scopes: &mut Vec<Scope>) {
-    // A decorated definition is one scope, decorators included.
-    let (target, start) = match node.parent() {
-        Some(p) if p.kind() == "decorated_definition" => (node, p.start_position().row),
-        _ => (node, node.start_position().row),
-    };
-    let Some(kind) = kind_of(lang, target.kind()) else {
+fn collect(lang: Lang, node: Node, decorated: Option<usize>, scopes: &mut Vec<Scope>) {
+    let Some(kind) = kind_of(lang, node.kind()) else {
         return;
     };
-    let end = last_row(target);
-    let body = body_of(target);
+    // A decorated definition is one scope, decorators included.
+    let start = decorated.unwrap_or(node.start_position().row);
+    let end = last_row(node);
+    let body = body_of(node);
     let mut push = |start: usize, end: usize, kind, inner: Option<(usize, usize)>| {
         if end > start {
             scopes.push(Scope { kind, start, end, inner });
@@ -221,7 +257,7 @@ fn collect(lang: Lang, node: Node, scopes: &mut Vec<Scope>) {
     };
     // A `case` has no braces of its own: its body is everything after the
     // label.
-    let inner = match target.kind() {
+    let inner = match node.kind() {
         "switch_case" | "switch_default" => (end > start).then(|| (start + 1, end)),
         _ => body.and_then(|b| inner_rows(lang, b)),
     };
@@ -284,6 +320,34 @@ class Shop:
     fn rows(scope: Option<Scope>) -> (usize, usize) {
         let s = scope.expect("a scope");
         (s.start, s.end)
+    }
+
+    #[test]
+    fn updated_outline_equals_a_fresh_one() {
+        let mut seed = 11usize;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let snippets = ["{", "}", "\n", "é", "if x {\n y();\n}\n", "fn g() {\n\n}\n", "/*", "\"", "    ", "x"];
+        for (source, name) in [(RUST, "a.rs"), (PYTHON, "a.py"), (TYPESCRIPT, "a.ts")] {
+            let path = Path::new(name);
+            let mut text = source.repeat(3);
+            let mut outline = Outline::parse(&text, path).unwrap();
+            for round in 0..200 {
+                let old = text.clone();
+                let at = text.floor_char_boundary(random(text.len() + 1));
+                let end = text.floor_char_boundary((at + random(12)).min(text.len()));
+                if round % 2 == 0 {
+                    text.insert_str(at, snippets[random(snippets.len())]);
+                } else {
+                    // Undo most of the damage, so the code stays recognizable.
+                    text = if round % 6 == 5 { source.repeat(3) } else { [&old[..at], &old[end..]].concat() };
+                }
+                outline = outline.update(&old, &text, path).unwrap();
+                assert_eq!(outline.scopes, Outline::parse(&text, path).unwrap().scopes, "{name} {round}\n{text}");
+            }
+        }
     }
 
     #[test]

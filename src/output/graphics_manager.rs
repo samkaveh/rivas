@@ -1,4 +1,3 @@
-use crate::debug;
 use crate::output::capabilities::TermCaps;
 use crate::output::kitty;
 use crate::{
@@ -133,11 +132,7 @@ lazy_static::lazy_static! {
 
 enum EntryStatus {
     Loading,
-    Ready(
-        #[allow(dead_code)] Arc<String>,
-        #[allow(dead_code)] Vec<(Arc<String>, u32)>,
-        #[allow(dead_code)] bool, /* has_animation */
-    ),
+    Ready,
     Error(String),
 }
 
@@ -175,6 +170,12 @@ enum Cmd {
         key: String,
         result: Result<LoadedData, String>,
     },
+    /// The rest of an animation whose first frame was already `Loaded`.
+    Frames {
+        key: String,
+        kitty_id: u32,
+        frames: Vec<(Arc<String>, u32)>,
+    },
     Place {
         key: String,
         rect: GfxRect,
@@ -186,8 +187,6 @@ enum Cmd {
         key: String,
     },
 }
-
-const CACHE_CAP: usize = 128;
 
 /// Single owner of all kitty graphics I/O. One thread, one channel, one registry
 /// of terminal-cached images. Components never touch stdout for images.
@@ -293,17 +292,13 @@ fn compute_dims(
 /// is the full raster (no crop); when scrolled/clipped it is the proportional
 /// vertical band. The full width is always kept (a slightly narrower placement
 /// simply downscales), so the image is never chopped horizontally.
-#[allow(clippy::too_many_arguments)]
 fn source_crop(
     raster_w: u32,
     raster_h: u32,
-    _full_cols: u32,
     full_rows: u32,
-    vis_cols: u32,
     vis_rows: u32,
     src_y_offset_cells: u32,
 ) -> (u32, u32, u32, u32) {
-    let _ = vis_cols;
     let fr = full_rows.max(1) as u64;
     let rw = raster_w as u64;
     let rh = raster_h as u64;
@@ -317,7 +312,9 @@ fn source_crop(
     (0, src_y_px as u32, crop_w as u32, crop_h as u32)
 }
 
-fn load(source: GfxSource) -> Result<LoadedData, String> {
+/// Produces the pixels for `source`. For an animation, `preview` gets the first
+/// frame as soon as it is ready.
+fn load(source: GfxSource, preview: &mut dyn FnMut(LoadedData)) -> Result<LoadedData, String> {
     match source {
         GfxSource::Image {
             url,
@@ -326,8 +323,21 @@ fn load(source: GfxSource) -> Result<LoadedData, String> {
             max_cols,
             max_rows,
         } => {
-            let data =
-                load_image(&url, base_dir.as_deref(), max_w).map_err(|e| format!("{:#}", e))?;
+            let mut show_first = |first: &ImageData| {
+                if let ImageData::Png(png, w, h) = first {
+                    preview(LoadedData {
+                        data: Arc::new(encode(png)),
+                        frames: Vec::new(),
+                        pixel_w: *w,
+                        pixel_h: *h,
+                        has_animation: false,
+                        max_cols,
+                        max_rows,
+                    });
+                }
+            };
+            let data = load_image(&url, base_dir.as_deref(), max_w, &mut show_first)
+                .map_err(|e| format!("{:#}", e))?;
             let w = data.width();
             let h = data.height();
             let (b64, frames) = match data {
@@ -401,7 +411,6 @@ fn transmit_at(
     rect: GfxRect,
     raster_w: u32,
     raster_h: u32,
-    full_cols: u32,
     full_rows: u32,
 ) {
     let vis_cols = rect.vis_cols.max(0) as u32;
@@ -409,9 +418,7 @@ fn transmit_at(
     let (sx, sy, sw, sh) = source_crop(
         raster_w,
         raster_h,
-        full_cols,
         full_rows,
-        vis_cols,
         vis_rows,
         rect.src_y_offset.max(0) as u32,
     );
@@ -431,35 +438,24 @@ fn transmit_at(
         sh,
     );
     if has_anim {
-        let fr: Vec<(&str, u32)> = frames.iter().map(|(s, d)| (s.as_str(), *d)).collect();
-        kitty::write_animation_frames_encoded(&mut *buf, id, &fr);
-        kitty::start_animation(&mut *buf, id);
+        send_frames(&mut buf, id, frames);
     }
-
-    debug::log_event(&debug::DebugEvent::KittyTransmit {
-        ts: debug::elapsed_ms(),
-        id,
-        cols: vis_cols,
-        rows: vis_rows,
-        crop_x: sx,
-        crop_y: sy,
-        crop_w: sw,
-        crop_h: sh,
-        data_size: data.len(),
-        has_animation: has_anim,
-    });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn place_at(id: u32, rect: GfxRect, raster_w: u32, raster_h: u32, full_cols: u32, full_rows: u32) {
+/// Adds `frames` to a transmitted image and starts playing it.
+fn send_frames(buf: &mut Vec<u8>, id: u32, frames: &[(Arc<String>, u32)]) {
+    let frames: Vec<(&str, u32)> = frames.iter().map(|(s, d)| (s.as_str(), *d)).collect();
+    kitty::write_animation_frames_encoded(buf, id, &frames);
+    kitty::start_animation(buf, id);
+}
+
+fn place_at(id: u32, rect: GfxRect, raster_w: u32, raster_h: u32, full_rows: u32) {
     let vis_cols = rect.vis_cols.max(0) as u32;
     let vis_rows = rect.vis_rows.max(0) as u32;
     let (sx, sy, sw, sh) = source_crop(
         raster_w,
         raster_h,
-        full_cols,
         full_rows,
-        vis_cols,
         vis_rows,
         rect.src_y_offset.max(0) as u32,
     );
@@ -471,20 +467,10 @@ fn place_at(id: u32, rect: GfxRect, raster_w: u32, raster_h: u32, full_cols: u32
     kitty::place_image(&mut *buf, id, vis_cols, vis_rows, sx, sy, sw, sh);
     write!(buf, "\x1b8").unwrap();
 
-    debug::log_event(&debug::DebugEvent::KittyPlace {
-        ts: debug::elapsed_ms(),
-        id,
-        cols: vis_cols,
-        rows: vis_rows,
-        crop_x: sx,
-        crop_y: sy,
-        crop_w: sw,
-        crop_h: sh,
-    });
 }
 
-fn evict(reg: &mut HashMap<String, Entry>, tick: u64) {
-    // First, free any terminal images whose refcount has dropped to 0. These
+fn evict(reg: &mut HashMap<String, Entry>) {
+    // Free any terminal images whose refcount has dropped to 0. These
     // are no longer referenced by any mounted component, so their pixels must be
     // released from the terminal immediately — otherwise they linger on screen /
     // accumulate in the terminal's graphic store even in small documents.
@@ -507,31 +493,6 @@ fn evict(reg: &mut HashMap<String, Entry>, tick: u64) {
     for k in to_remove {
         reg.remove(&k);
     }
-
-    // Then, if we are still over the cap, evict the least-recently-used
-    // zero-refcount entries until back under the cap.
-    if reg.len() <= CACHE_CAP {
-        let _ = tick;
-        return;
-    }
-    let mut released: Vec<(u64, String)> = reg
-        .iter()
-        .filter(|(_, e)| e.refcount == 0)
-        .map(|(k, e)| (e.last_used, k.clone()))
-        .collect();
-    released.sort_by_key(|(t, _)| *t);
-    for (_, k) in released {
-        if reg.len() <= CACHE_CAP {
-            break;
-        }
-        if let Some(e) = reg.get(&k) {
-            if e.refcount == 0 {
-                kitty::delete_image(&mut *buf, e.kitty_id);
-                reg.remove(&k);
-            }
-        }
-    }
-    let _ = tick;
 }
 
 impl GraphicsManager {
@@ -553,7 +514,7 @@ impl GraphicsManager {
         let caps = TermCaps::detect().ok();
         let mut reg = self.registry.lock().unwrap();
         for (key, e) in reg.iter_mut() {
-            if !matches!(e.status, EntryStatus::Ready(..)) || e.raster_w == 0 || e.raster_h == 0 {
+            if !matches!(e.status, EntryStatus::Ready) || e.raster_w == 0 || e.raster_h == 0 {
                 continue;
             }
             let (c, r) = compute_dims(
@@ -612,8 +573,19 @@ impl GraphicsManager {
                     drop(reg);
                     let tx = tx.clone();
                     std::thread::spawn(move || {
-                        let result = load(source);
-                        let _ = tx.send(Cmd::Loaded { key, result });
+                        let mut previewed = false;
+                        let result = load(source, &mut |first| {
+                            previewed = true;
+                            let _ = tx.send(Cmd::Loaded { key: key.clone(), result: Ok(first) });
+                        });
+                        let _ = match result {
+                            Ok(LoadedData { frames, .. }) if previewed => {
+                                tx.send(Cmd::Frames { key, kitty_id, frames })
+                            }
+                            // The first frame stays on screen.
+                            Err(_) if previewed => return,
+                            result => tx.send(Cmd::Loaded { key, result }),
+                        };
                     });
                 }
                 Cmd::Loaded { key, result } => {
@@ -644,11 +616,7 @@ impl GraphicsManager {
                             Some(en) => en,
                             None => continue,
                         };
-                        en.status = EntryStatus::Ready(
-                            loaded.data.clone(),
-                            loaded.frames.clone(),
-                            loaded.has_animation,
-                        );
+                        en.status = EntryStatus::Ready;
                         en.cell_cols = cell_cols;
                         en.cell_rows = cell_rows;
                         en.raster_w = loaded.pixel_w;
@@ -681,26 +649,23 @@ impl GraphicsManager {
                         src_y_offset: 0,
                     });
                     transmit_at(
-                        kitty_id, &data, &frames, has_anim, rect, raster_w, raster_h, cell_cols,
-                        cell_rows,
+                        kitty_id, &data, &frames, has_anim, rect, raster_w, raster_h, cell_rows,
                     );
                     // If a Place command was received before loading completed,
                     // place the now-cached image at the target position.
                     if visible {
-                        place_at(kitty_id, rect, raster_w, raster_h, cell_cols, cell_rows);
+                        place_at(kitty_id, rect, raster_w, raster_h, cell_rows);
                     }
-                    debug::log_event(&debug::DebugEvent::ImageLoad {
-                        ts: debug::elapsed_ms(),
-                        url: key,
-                        pixel_w: loaded.pixel_w,
-                        pixel_h: loaded.pixel_h,
-                        cell_cols,
-                        cell_rows,
-                        load_ms: 0,
-                    });
+                }
+                Cmd::Frames { key, kitty_id, frames } => {
+                    // Skip it when the graphic is gone, or was loaded anew.
+                    let current = registry.lock().unwrap().get(&key).map(|e| e.kitty_id);
+                    if current == Some(kitty_id) {
+                        send_frames(&mut PENDING_OUTPUT.lock().unwrap(), kitty_id, &frames);
+                    }
                 }
                 Cmd::Place { key, rect } => {
-                    let (kitty_id, ready, raster_w, raster_h, full_cols, full_rows) = {
+                    let (kitty_id, ready, raster_w, raster_h, full_rows) = {
                         let mut reg = registry.lock().unwrap();
                         let en = match reg.get_mut(&key) {
                             Some(e) => e,
@@ -711,15 +676,14 @@ impl GraphicsManager {
                         en.last_used = tick;
                         (
                             en.kitty_id,
-                            matches!(en.status, EntryStatus::Ready(..)),
+                            matches!(en.status, EntryStatus::Ready),
                             en.raster_w,
                             en.raster_h,
-                            en.cell_cols,
                             en.cell_rows,
                         )
                     };
                     if ready {
-                        place_at(kitty_id, rect, raster_w, raster_h, full_cols, full_rows);
+                        place_at(kitty_id, rect, raster_w, raster_h, full_rows);
                     }
                 }
                 Cmd::Detach { key } => {
@@ -732,16 +696,11 @@ impl GraphicsManager {
                         en.desired = None;
                         en.visible = false;
                         en.last_used = tick;
-                        (en.kitty_id, matches!(en.status, EntryStatus::Ready(..)))
+                        (en.kitty_id, matches!(en.status, EntryStatus::Ready))
                     };
                     if ready {
                         let mut buf = PENDING_OUTPUT.lock().unwrap();
                         kitty::delete_placements(&mut *buf, kitty_id);
-                        debug::log_event(&debug::DebugEvent::KittyDelete {
-                            ts: debug::elapsed_ms(),
-                            id: kitty_id,
-                            scope: "placements".into(),
-                        });
                     }
                 }
                 Cmd::Release { key } => {
@@ -752,7 +711,7 @@ impl GraphicsManager {
                     } else {
                         continue;
                     }
-                    evict(&mut reg, tick);
+                    evict(&mut reg);
                 }
             }
         }
@@ -842,6 +801,11 @@ pub fn gfx_error(key: &str) -> Option<String> {
 /// Returns the number of graphics currently being loaded in the background.
 pub fn pending_graphics_count() -> usize {
     graphics().pending_count()
+}
+
+/// Whether graphics commands are waiting for the next [`flush_output`].
+pub fn has_pending_output() -> bool {
+    !PENDING_OUTPUT.lock().unwrap().is_empty()
 }
 
 /// Drain the pending kitty output buffer to stdout.  Must be called from the
@@ -1019,7 +983,7 @@ mod tests {
     #[test]
     fn full_visibility_uses_whole_raster() {
         assert_eq!(
-            source_crop(3200, 1800, 94, 26, 94, 26, 0),
+            source_crop(3200, 1800, 26, 26, 0),
             (0, 0, 3200, 1800)
         );
     }
@@ -1027,7 +991,7 @@ mod tests {
     #[test]
     fn scrolled_clip_is_proportional() {
         // half the rows visible starting 1 row in (of 26) on a 3200x1800 raster
-        let (sx, sy, sw, sh) = source_crop(3200, 1800, 100, 40, 100, 20, 3);
+        let (sx, sy, sw, sh) = source_crop(3200, 1800, 40, 20, 3);
         assert_eq!(sx, 0);
         assert_eq!(sw, 3200, "full width when not clipped horizontally");
         assert_eq!(sh, 900, "half of 1800 for 20/40 rows");
@@ -1041,7 +1005,7 @@ mod tests {
         // Even when the visible window is narrower than the full diagram, the
         // full raster width is used and the terminal downscales the placement,
         // so the image is never chopped horizontally.
-        let (sx, _sy, sw, sh) = source_crop(2000, 1000, 100, 50, 40, 50, 0);
+        let (sx, _sy, sw, sh) = source_crop(2000, 1000, 50, 50, 0);
         assert_eq!(sx, 0);
         assert_eq!(sw, 2000, "full raster width always kept");
         assert_eq!(sh, 1000, "full height");

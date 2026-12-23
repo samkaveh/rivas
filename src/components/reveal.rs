@@ -270,7 +270,7 @@ mod tests {
         let out = element! {
             View(width: 40, padding_left: 3, flex_direction: FlexDirection::Column) {
                 BlocksRenderer(
-                    blocks: doc.blocks,
+                    blocks: std::sync::Arc::new(doc.blocks),
                     reveal: Some(reveal_for(source, cursor, selection)),
                     tight: true,
                 )

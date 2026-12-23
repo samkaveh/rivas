@@ -4,6 +4,8 @@ pub mod keymap;
 pub mod mode;
 pub mod structure;
 
+use std::sync::{Arc, Mutex};
+
 use crate::assets::math::{self, MathMode};
 
 pub use buffer::Buffer;
@@ -73,6 +75,8 @@ pub struct EditorState {
     pub diff_requested: Option<(Option<String>, Option<String>)>,
     /// Closed folds and the parsed structure of source files.
     pub structure: structure::Structure,
+    /// The last text handed out by [`text`](EditorState::text).
+    snapshot: Mutex<Arc<String>>,
 }
 
 impl EditorState {
@@ -105,7 +109,24 @@ impl EditorState {
             help_requested: false,
             diff_requested: None,
             structure: Default::default(),
+            snapshot: Default::default(),
         }
+    }
+
+    /// The buffer as one string. As long as the text stays the same this is
+    /// the same `Arc`, so callers can share it and compare it by pointer.
+    pub fn text(&self) -> Arc<String> {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        if !self.buf.matches(&snapshot) {
+            *snapshot = Arc::new(self.buf.to_text());
+        }
+        snapshot.clone()
+    }
+
+    /// Whether the file is a picture: there is no text to edit, and writing the
+    /// (empty) buffer would destroy it.
+    pub(crate) fn is_picture(&self) -> bool {
+        crate::filetype::is_picture(std::path::Path::new(&self.filename))
     }
 
     /// Returns the numeric count from the count buffer, defaulting to 1.
@@ -510,6 +531,17 @@ impl EditorState {
             }
             return false;
         }
+        if self.is_picture() {
+            match cmd.trim() {
+                "w" | "write" => {
+                    self.message = "E: Images are read-only".into();
+                    return false;
+                }
+                // Nothing to save: just quit.
+                "wq" | "x" | "wq!" => return true,
+                _ => {}
+            }
+        }
         match cmd.trim() {
             "w" | "write" => {
                 let p = std::path::Path::new(&self.filename);
@@ -688,6 +720,27 @@ mod tests {
         for c in chars.chars() {
             key(s, c);
         }
+    }
+
+    #[test]
+    fn pictures_are_never_edited_or_written() {
+        let path = std::env::temp_dir().join(format!("rivas_ro_{}.png", std::process::id()));
+        std::fs::write(&path, "image bytes").unwrap();
+        let mut s = EditorState::new(path.to_string_lossy().to_string(), "");
+        keys(&mut s, "ihello");
+        esc(&mut s);
+        keys(&mut s, "op");
+        assert_eq!(s.mode, Mode::Normal);
+        assert_eq!(s.buf.to_text(), "");
+        assert!(!s.modified);
+        for (cmd, quits) in [("w", false), ("write", false), ("wq", true), ("x", true), ("wq!", true), ("q", true)] {
+            s.cmd_buf = cmd.into();
+            assert_eq!(s.execute_command(), quits, "{cmd}");
+        }
+        key(&mut s, 'Z');
+        assert!(handle_key(&mut s, KeyCode::Char('Z'), false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "image bytes");
+        let _ = std::fs::remove_file(&path);
     }
 
     // ═════════════════════════════════════════════════════════════════════
@@ -2358,7 +2411,7 @@ mod tests {
         // β at cols 2 and 6; searching backward from col 8 finds col 6
         let result = b.search_backward("β", 0, 8);
         assert!(result.is_some());
-        let (r, c) = result.unwrap();
+        let (_, c) = result.unwrap();
         assert_eq!(c, 6);
     }
 
@@ -2562,7 +2615,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_X_deletes_back() {
+    fn unicode_shift_x_deletes_back() {
         let mut s = ed("αβγ");
         s.col = 1;
         key(&mut s, 'X');
@@ -2924,7 +2977,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_A_end_of_line() {
+    fn unicode_shift_a_end_of_line() {
         let mut s = ed("αβγ");
         key(&mut s, 'A');
         assert_eq!(s.col, 3); // after last char
@@ -2932,7 +2985,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_I_first_non_blank() {
+    fn unicode_shift_i_first_non_blank() {
         let mut s = ed("   αβγ");
         key(&mut s, 'I');
         assert_eq!(s.col, 3);

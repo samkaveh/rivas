@@ -58,6 +58,24 @@ pub fn is_markdown(path: &Path) -> bool {
     kind_of(path) == FileKind::Markdown
 }
 
+/// Whether the terminal viewer shows `path` as a picture. These files have no
+/// text to edit, so they open read-only. SVG is left out because it is text
+/// and opens as editable source; AVIF because it cannot be decoded.
+pub fn is_picture(path: &Path) -> bool {
+    kind_of(path) == FileKind::Image && !matches!(extension(path).as_str(), "svg" | "avif")
+}
+
+/// The editor text for `path`: its content, or nothing for a picture.
+/// Fails on other files that are not text.
+pub fn read_editable(path: &Path) -> std::io::Result<String> {
+    if is_picture(path) {
+        // Still report a missing or unreadable file.
+        std::fs::File::open(path)?;
+        return Ok(String::new());
+    }
+    std::fs::read_to_string(path)
+}
+
 /// Whether `bytes` look like text: valid UTF-8 without NUL bytes in the first
 /// few kilobytes (the same heuristic git and most editors use).
 pub fn looks_like_text(bytes: &[u8]) -> bool {
@@ -170,6 +188,16 @@ mod tests {
         assert_eq!(kind_of(Path::new("notes.txt")), FileKind::Text);
         assert_eq!(kind_of(Path::new("logo.PNG")), FileKind::Image);
         assert_eq!(kind_of(Path::new("paper.pdf")), FileKind::Binary);
+    }
+
+    #[test]
+    fn pictures_are_raster_images() {
+        for name in ["a.png", "a.JPG", "a.jpeg", "a.gif", "a.webp", "a.bmp", "a.ico"] {
+            assert!(is_picture(Path::new(name)), "{name}");
+        }
+        for name in ["a.svg", "a.avif", "a.md", "a.rs", "a.pdf"] {
+            assert!(!is_picture(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

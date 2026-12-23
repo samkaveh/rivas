@@ -2,7 +2,6 @@
 //! objects, all driven by the tree-sitter [`Outline`].
 
 use std::collections::BTreeSet;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -16,8 +15,8 @@ use super::{EditorState, Mode};
 pub struct Structure {
     /// Closed folds as `(header line, last line)`.
     pub folds: BTreeSet<(usize, usize)>,
-    /// Outline of the buffer text with the given hash.
-    cache: Mutex<Option<(u64, Arc<Outline>)>>,
+    /// Outline of the given buffer text and file name.
+    cache: Mutex<Option<(Arc<String>, String, Arc<Outline>)>>,
 }
 
 impl EditorState {
@@ -27,16 +26,16 @@ impl EditorState {
         if !syntax::is_supported(path) {
             return None;
         }
-        let text = self.buf.to_text();
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (&text, &self.filename).hash(&mut hasher);
-        let key = hasher.finish();
+        let text = self.text();
         let mut cache = self.structure.cache.lock().ok()?;
         match cache.as_ref() {
-            Some((k, outline)) if *k == key => Some(outline.clone()),
-            _ => {
-                let outline = Arc::new(Outline::parse(&text, path)?);
-                *cache = Some((key, outline.clone()));
+            Some((t, name, outline)) if Arc::ptr_eq(t, &text) && *name == self.filename => Some(outline.clone()),
+            cached => {
+                let outline = Arc::new(match cached {
+                    Some((old, name, outline)) if *name == self.filename => outline.update(old, &text, path)?,
+                    _ => Outline::parse(&text, path)?,
+                });
+                *cache = Some((text, self.filename.clone(), outline.clone()));
                 Some(outline)
             }
         }

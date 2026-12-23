@@ -60,6 +60,25 @@ impl Buffer {
         self.lines.join("\n")
     }
 
+    /// Whether [`to_text`](Buffer::to_text) would return exactly `text`,
+    /// without building the string.
+    pub fn matches(&self, text: &str) -> bool {
+        let mut rest = text.as_bytes();
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                match rest.strip_prefix(b"\n") {
+                    Some(r) => rest = r,
+                    None => return false,
+                }
+            }
+            match rest.strip_prefix(line.as_bytes()) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        }
+        rest.is_empty()
+    }
+
     /// Returns the number of lines in the buffer.
     pub fn line_count(&self) -> usize {
         self.lines.len()
@@ -70,14 +89,6 @@ impl Buffer {
     /// Clamps `row` to the valid range — never panics.
     pub fn line(&self, row: usize) -> &str {
         &self.lines[row.min(self.lines.len().saturating_sub(1))]
-    }
-
-    /// Returns a mutable reference to the content of line `row`.
-    ///
-    /// Clamps `row` to the valid range — never panics.
-    pub fn line_mut(&mut self, row: usize) -> &mut String {
-        let idx = row.min(self.lines.len().saturating_sub(1));
-        &mut self.lines[idx]
     }
 
     /// Returns the number of Unicode characters (scalar values) in line `row`.
@@ -841,7 +852,7 @@ mod tests {
         // β positions: col 2 and col 6; searching backward from col 8 finds col 6
         let result = b.search_backward("β", 0, 8);
         assert!(result.is_some());
-        let (r, c) = result.unwrap();
+        let (_, c) = result.unwrap();
         assert_eq!(c, 6);
     }
 

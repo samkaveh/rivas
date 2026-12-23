@@ -4,7 +4,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 #[cfg(test)]
 use syntect::highlighting::ThemeSet;
-use syntect::{easy::HighlightLines, parsing::SyntaxSet};
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 /// Bundled syntect syntax set (loaded once).
 pub static SS: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_nonewlines);
@@ -81,7 +83,7 @@ fn palette_theme(p: &crate::theme::Theme) -> syntect::highlighting::Theme {
 }
 
 /// The syntax theme for the active app theme (built once per palette).
-fn highlight_theme() -> std::sync::Arc<syntect::highlighting::Theme> {
+pub fn highlight_theme() -> std::sync::Arc<syntect::highlighting::Theme> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     static CACHE: LazyLock<Mutex<HashMap<usize, Arc<syntect::highlighting::Theme>>>> =
@@ -96,6 +98,56 @@ fn highlight_theme() -> std::sync::Arc<syntect::highlighting::Theme> {
 
 /// Lines longer than this are not syntax-highlighted.
 const MAX_HIGHLIGHT_LINE: usize = 20_000;
+
+fn to_span((style, text): (syntect::highlighting::Style, &str)) -> (String, Color) {
+    let c = style.foreground;
+    (text.to_string(), Color::Rgb { r: c.r, g: c.g, b: c.b })
+}
+
+/// The highlighter's state between two lines. Equal states followed by equal
+/// text highlight the same.
+#[derive(Clone, PartialEq)]
+pub struct LineState {
+    parse: ParseState,
+    highlight: HighlightState,
+}
+
+/// Highlights a file line by line from any [`LineState`].
+pub struct LineHighlighter<'a> {
+    syntax: &'static SyntaxReference,
+    highlighter: Highlighter<'a>,
+}
+
+impl<'a> LineHighlighter<'a> {
+    /// Uses the grammar named by `token` (plain text when unknown).
+    pub fn new(token: &str, theme: &'a syntect::highlighting::Theme) -> Self {
+        Self {
+            syntax: SS.find_syntax_by_token(token).unwrap_or_else(|| SS.find_syntax_plain_text()),
+            highlighter: Highlighter::new(theme),
+        }
+    }
+
+    /// The state at the start of a file.
+    pub fn start(&self) -> LineState {
+        LineState {
+            parse: ParseState::new(self.syntax),
+            highlight: HighlightState::new(&self.highlighter, ScopeStack::new()),
+        }
+    }
+
+    /// Spans of `line`, moving `state` past it.
+    pub fn line(&self, state: &mut LineState, line: &str, fallback: Color) -> Vec<(String, Color)> {
+        if line.len() > MAX_HIGHLIGHT_LINE {
+            return vec![(line.to_string(), fallback)];
+        }
+        match state.parse.parse_line(line, &SS) {
+            Ok(ops) => HighlightIterator::new(&mut state.highlight, &ops, line, &self.highlighter)
+                .map(to_span)
+                .collect(),
+            Err(_) => vec![(line.to_string(), fallback)],
+        }
+    }
+}
 
 /// Highlights each line of `text` under the given syntax token and returns
 /// byte-aligned `(text, color)` spans (one vec per logical line).
@@ -118,21 +170,7 @@ pub fn highlight_source(text: &str, token: &str, fallback: Color) -> Vec<Vec<(St
             continue;
         }
         match highlighter.highlight_line(line, &SS) {
-            Ok(regions) => {
-                lines.push(
-                    regions
-                        .iter()
-                        .map(|(style, t)| {
-                            let color = Color::Rgb {
-                                r: style.foreground.r,
-                                g: style.foreground.g,
-                                b: style.foreground.b,
-                            };
-                            (t.to_string(), color)
-                        })
-                        .collect(),
-                );
-            }
+            Ok(regions) => lines.push(regions.into_iter().map(to_span).collect()),
             Err(_) => {
                 lines.push(vec![(line.to_string(), fallback)]);
             }

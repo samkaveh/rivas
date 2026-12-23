@@ -20,6 +20,14 @@ mod visual;
 /// Returns `true` if the editor should quit (e.g., `:q`, `ZZ`).
 pub fn handle_key(s: &mut EditorState, code: KeyCode, ctrl: bool) -> bool {
     s.message.clear();
+    // Pictures have no text: only the command line and `ZZ` / `ZQ` apply.
+    if s.is_picture()
+        && s.mode == Mode::Normal
+        && s.pending != Some('Z')
+        && (ctrl || !matches!(code, KeyCode::Char(':' | 'Z')))
+    {
+        return false;
+    }
     let before = (s.row, s.buf.line_count());
     let paging = matches!(code, KeyCode::PageUp | KeyCode::PageDown)
         || (ctrl && matches!(code, KeyCode::Char('d' | 'u' | 'f' | 'b')));

@@ -24,8 +24,6 @@ use crate::document::source::CHUNK_LINES;
 use crate::output::graphics_manager::IMAGE_HEIGHT_CACHE;
 use crate::theme;
 use iocraft::prelude::*;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -124,14 +122,6 @@ pub(crate) fn ScrollIntoViewContainer(
                             );
                             if let Some(target) = target {
                                 scroll_ref.write().scroll_to(target);
-                                debug::log_event(&debug::DebugEvent::CursorScroll {
-                                    ts: debug::elapsed_ms(),
-                                    block_top: block_top_content,
-                                    block_bottom: block_bottom_content,
-                                    scroll_off,
-                                    target,
-                                    viewport_h,
-                                });
                             }
                         }
                         pending.set(false);
@@ -223,9 +213,9 @@ pub(crate) fn locate_cursor(text: &str, rel_off: usize) -> (Option<usize>, usize
 #[derive(Default, Props)]
 pub struct BlocksRendererProps {
     /// The parsed Markdown blocks to render.
-    pub blocks: Vec<Block>,
+    pub blocks: Arc<Vec<Block>>,
     /// The full source text of the document (for byte-offset calculations in the editor).
-    pub content: String,
+    pub content: Arc<String>,
     /// File path for resolving relative image/link URLs.
     pub file_path: PathBuf,
     /// Optional viewport dimensions for line wrapping and responsive rendering.
@@ -236,10 +226,6 @@ pub struct BlocksRendererProps {
     pub editor_state: Option<Ref<Option<EditorState>>>,
     /// Handle for scrolling the cursor into view.
     pub scroll_handle: Option<Ref<ScrollViewHandle>>,
-    /// `true` to render debug overlays (block boundaries, byte offsets).
-    pub debug: bool,
-    /// `true` to render inline debug annotations (highlight spans, block types).
-    pub debug_annotations: bool,
     /// Stack blocks with no gap between them (list item contents).
     pub tight: bool,
     /// Render prose in the secondary (muted) text color (block quotes).
@@ -247,6 +233,17 @@ pub struct BlocksRendererProps {
     /// For the blocks inside a container: where the cursor and selection are,
     /// so the block they touch shows its source.
     pub reveal: Option<Reveal>,
+}
+
+/// Where every block starts, and what that was computed from.
+struct Layout {
+    content: Arc<String>,
+    block_count: usize,
+    folds: Option<Arc<Vec<(usize, usize)>>>,
+    width: Option<u32>,
+    generation: u64,
+    /// Cumulative heights and byte offsets, see [`build_cumulative_heights`].
+    offsets: Arc<(Vec<u32>, Vec<usize>)>,
 }
 
 /// Blocks that reveal parts of themselves instead of switching as a whole.
@@ -287,7 +284,6 @@ pub fn BlocksRenderer(
         cursor_offset_val,
     );
     let file_path = props.file_path.clone();
-    let vh = props.viewport.as_ref().and_then(|v| v.height);
     let vw = props.viewport.as_ref().and_then(|v| v.width);
     let cursor_offset = props.cursor_offset.as_ref().map(|r| r.get());
 
@@ -337,40 +333,44 @@ pub fn BlocksRenderer(
 
     let block_counts = props.blocks.len();
 
-    // Cache cumulative block heights and start offsets — only recompute when
-    // the document content, block count, width or graphics sizing changes. The
-    // content fingerprint is what catches in-place edits (same block count):
-    // without it, retyping inside a paragraph would keep stale placeholder
-    // heights for virtualized blocks until a resize or image load.
-    let mut content_hasher = DefaultHasher::new();
-    props.content.hash(&mut content_hasher);
-    if let Some((_, folds)) = &code {
-        folds.hash(&mut content_hasher);
-    }
-    let cum_key = format!(
-        "{}:{:016x}:{}:{}",
-        block_counts,
-        content_hasher.finish(),
-        vw.unwrap_or(0),
-        IMAGE_HEIGHT_CACHE.generation()
-    );
-    let mut cum_data = hooks.use_ref(|| (Vec::<u32>::new(), Vec::<usize>::new()));
-    let mut cum_key_ref = hooks.use_ref(String::new);
-    if *cum_key_ref.read() != cum_key {
-        let (mut heights, starts) = build_cumulative_heights(&props.blocks, &props.content, vw);
-        if code.is_some() {
-            // Folded lines take no rows.
-            let mut hidden = 0u32;
-            for i in 0..block_counts {
-                if let (Some(decor), Block::Source { lines, .. }) = (decor_for(i), &props.blocks[i]) {
-                    hidden += (0..lines.len()).filter(|&n| decor.is_hidden(n)).count() as u32;
+    // Cumulative block heights and start offsets: only recomputed when the
+    // text, the folds, the width or the size of a graphic changes. Holding on
+    // to the text it was computed for makes the pointer comparison safe.
+    let mut layout = hooks.use_ref(|| None::<Layout>);
+    if top_level {
+        let folds = code.as_ref().map(|(_, folds)| folds.clone());
+        let generation = IMAGE_HEIGHT_CACHE.generation();
+        let fresh = layout.read().as_ref().is_some_and(|l| {
+            Arc::ptr_eq(&l.content, &props.content)
+                && l.block_count == block_counts
+                && l.folds == folds
+                && l.width == vw
+                && l.generation == generation
+        });
+        if !fresh {
+            let (mut heights, starts) = build_cumulative_heights(&props.blocks, &props.content, vw);
+            if folds.as_ref().is_some_and(|f| !f.is_empty()) {
+                // Folded lines take no rows.
+                let mut hidden = 0u32;
+                for i in 0..block_counts {
+                    if let (Some(decor), Block::Source { lines, .. }) = (decor_for(i), &props.blocks[i]) {
+                        hidden += (0..lines.len()).filter(|&n| decor.is_hidden(n)).count() as u32;
+                    }
+                    heights[i + 1] = heights[i + 1].saturating_sub(hidden);
                 }
-                heights[i + 1] = heights[i + 1].saturating_sub(hidden);
             }
+            layout.set(Some(Layout {
+                content: props.content.clone(),
+                block_count: block_counts,
+                folds,
+                width: vw,
+                generation,
+                offsets: Arc::new((heights, starts)),
+            }));
         }
-        cum_data.set((heights, starts));
-        cum_key_ref.set(cum_key);
     }
+    let offsets = layout.read().as_ref().map(|l| l.offsets.clone()).unwrap_or_default();
+    let (heights, starts) = &*offsets;
 
     // Binary search to find visible range using cached cumulative heights
     let scroll_offset = props
@@ -381,60 +381,30 @@ pub fn BlocksRenderer(
         .max(0) as u32;
     let viewport_h = props.viewport.as_ref().map(|v| v.height()).unwrap_or(24);
     let buffer = viewport_h * 2;
-    let (heights, starts) = {
-        let d = cum_data.read();
-        (d.0.clone(), d.1.clone())
-    };
 
-    let cursor_block_idx = find_cursor_block(&starts, cursor_offset, block_counts);
+    let cursor_block_idx = find_cursor_block(starts, cursor_offset, block_counts);
 
     // Only the top-level renderer virtualizes; nested containers (quotes, list
     // items) are short and receive no scroll offset of their own.
     let (first_visible, last_visible) = if top_level {
+        let is_source = matches!(props.blocks.first(), Some(Block::Source { .. }));
+        // Source files also keep a screen above the viewport: the page starts
+        // with a padding row the heights don't know about, and chunks have no
+        // gap between them to hide it. Markdown heights are estimates, so
+        // drawing more blocks above would shift the text on screen.
+        let above = if is_source { (viewport_h as u32).min(scroll_offset) } else { 0 };
         visible_range_with_cursor(
-            scroll_offset,
+            scroll_offset - above,
             viewport_h as u32,
-            buffer,
-            &heights,
+            buffer + above,
+            heights,
             block_counts,
             cursor_block_idx,
+            is_source,
         )
     } else {
         (0, block_counts)
     };
-
-    // Log render tick for debug
-    if props.debug {
-        if let Some(state_ref) = &props.editor_state {
-            let s_opt = state_ref.read();
-            if let Some(s) = s_opt.as_ref() {
-                debug::log_event(&debug::DebugEvent::RenderTick {
-                    ts: debug::elapsed_ms(),
-                    cursor: debug::CursorPos {
-                        byte: s.absolute_byte_offset(),
-                        row: s.row,
-                        col: s.col,
-                    },
-                    scroll: props
-                        .viewport
-                        .as_ref()
-                        .and_then(|v| v.scroll_offset)
-                        .unwrap_or(0),
-                    content_height: props
-                        .scroll_handle
-                        .as_ref()
-                        .map(|h| h.read().content_height() as i32)
-                        .unwrap_or(0),
-                    viewport: debug::ViewportInfo {
-                        w: vw.unwrap_or(80),
-                        h: vh.unwrap_or(24),
-                    },
-                    blocks: block_counts,
-                    mode: format!("{:?}", s.mode),
-                });
-            }
-        }
-    }
 
     let cursor_style = match mode {
         Mode::Insert => CursorStyle::Insert,
@@ -443,7 +413,7 @@ pub fn BlocksRenderer(
     };
 
     // Shared with revealed list items, which slice their own source from it.
-    let content = Arc::new(if top_level { props.content.clone() } else { String::new() });
+    let content = props.content.clone();
 
     let nested_regions = props
         .reveal
@@ -451,17 +421,21 @@ pub fn BlocksRenderer(
         .map(|r| r.child_regions(&props.blocks))
         .unwrap_or_default();
 
+    // Off-screen blocks are one spacer above and one below the visible ones
+    // (heights already include the gaps between blocks).
+    let spacer = |rows: u32| (rows > 0).then(|| element!(View(height: rows)).into_any());
+    let (rows_above, rows_below) = if top_level {
+        (heights[first_visible], heights[block_counts] - heights[last_visible])
+    } else {
+        (0, 0)
+    };
+
     element! {
         View(flex_direction: FlexDirection::Column) {
-            #(props.blocks.iter().enumerate().map(|(i, block)| {
+            #(spacer(rows_above))
+            #((first_visible..last_visible).map(|i| {
+                let block = &props.blocks[i];
                 let gap = block_gap(props.blocks.get(i + 1), props.tight);
-
-                // Virtual scrolling: skip off-screen blocks (spacer height
-                // already includes the trailing gap).
-                if i < first_visible || i >= last_visible {
-                    let h = heights[i + 1] - heights[i];
-                    return element! { View(height: h) {} }.into_any();
-                }
 
                 let span = block.span();
                 let next_span_start = props.blocks.get(i + 1).map(|b| b.span().0).unwrap_or(props.content.len());
@@ -574,7 +548,7 @@ pub fn BlocksRenderer(
                 });
 
                 // Wrap with debug border/label if debug annotations are enabled
-                let rendered = if props.debug_annotations {
+                let rendered = if top_level && debug::are_annotations_enabled() {
                     let (label, color) = match block {
                         Block::Heading { .. } => ("H".to_string(), theme::dbg_heading()),
                         Block::Paragraph { .. } => ("P".to_string(), theme::dbg_paragraph()),
@@ -591,14 +565,6 @@ pub fn BlocksRenderer(
                         Block::Source { .. } => ("Src".to_string(), theme::dbg_code()),
                     };
                     let est_h = estimate_block_height(block, &props.content, vw);
-                    debug::log_event(&debug::DebugEvent::BlockLayout {
-                        ts: debug::elapsed_ms(),
-                        idx: i,
-                        block_type: label.clone(),
-                        span_start: span.0,
-                        span_end: span.1,
-                        est_height: est_h,
-                    });
                     element! {
                         View(flex_direction: FlexDirection::Column) {
                             View(flex_direction: FlexDirection::Row, background_color: color, padding_left: 1) {
@@ -654,11 +620,12 @@ pub fn BlocksRenderer(
                 };
 
                 element! {
-                    View(flex_direction: FlexDirection::Column, margin_bottom: gap) {
+                    View(key: i, flex_direction: FlexDirection::Column, margin_bottom: gap) {
                         #(Some(body))
                     }
                 }.into_any()
             }))
+            #(spacer(rows_below))
         }
     }
 }

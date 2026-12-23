@@ -35,13 +35,15 @@ pub fn quote_bar() -> BorderStyle {
     })
 }
 
+/// Columns taken by the bar and its padding.
+pub const QUOTE_INDENT: u32 = 3;
+
 /// Renders a blockquote: a full-height accent bar and the quoted blocks set
 /// in a softer color, with no background box (quotes recede; code advances).
 #[component]
 pub fn QuoteBlock(props: &QuoteBlockProps) -> impl Into<AnyElement<'static>> {
     let file_path = props.file_path.clone().unwrap_or_default();
-    // The bar and its padding.
-    let reveal = props.reveal.clone().map(|r| r.indented(3));
+    let reveal = props.reveal.clone().map(|r| r.indented(QUOTE_INDENT));
     element! {
         View(
             flex_direction: FlexDirection::Column,
@@ -51,9 +53,9 @@ pub fn QuoteBlock(props: &QuoteBlockProps) -> impl Into<AnyElement<'static>> {
             padding_left: 2,
         ) {
             BlocksRenderer(
-                blocks: props.children.clone(),
+                blocks: std::sync::Arc::new(props.children.clone()),
                 file_path: file_path,
-                viewport: props.viewport.clone(),
+                viewport: props.viewport.as_ref().map(|v| v.inset(QUOTE_INDENT)),
                 muted: true,
                 reveal,
             )

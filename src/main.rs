@@ -35,14 +35,23 @@ enum AppAction {
 /// Switches to `new_path`, first auto-saving the current buffer to *its own*
 /// file (never the file being opened) when modified on disk.
 fn switch_file(old_path: &PathBuf, new_path: &PathBuf, content: &str) -> anyhow::Result<String> {
-    if old_path != new_path && old_path.exists() && old_path.is_file() {
-        if let Ok(on_disk) = fs::read_to_string(old_path) {
-            if on_disk != content {
-                let _ = fs::write(old_path, content);
-            }
+    if old_path != new_path {
+        auto_save(old_path, content);
+    }
+    Ok(filetype::read_editable(new_path)?)
+}
+
+/// Writes the buffer to its file when it differs from what is on disk.
+/// Pictures have no buffer text and are never written.
+fn auto_save(path: &std::path::Path, content: &str) {
+    if !path.is_file() || filetype::is_picture(path) {
+        return;
+    }
+    if let Ok(on_disk) = fs::read_to_string(path) {
+        if on_disk != content {
+            let _ = fs::write(path, content);
         }
     }
-    Ok(fs::read_to_string(new_path)?)
 }
 
 #[derive(Parser)]
@@ -52,22 +61,16 @@ fn switch_file(old_path: &PathBuf, new_path: &PathBuf, content: &str) -> anyhow:
     about = "Terminal markdown viewer and editor with pixel perfect rendering"
 )]
 struct Cli {
-    /// Markdown file to view (reads stdin if omitted)
+    /// Markdown, text or image file to view (reads stdin if omitted)
     file: Option<PathBuf>,
     /// Color theme. One of: tokyo-night (default), dracula, nord,
     /// gruvbox-dark, catppuccin-mocha, solarized-light. Cycle at runtime
     /// with Ctrl+T.
     #[arg(short, long, default_value = "tokyo-night")]
     theme: String,
-    /// Enable debug mode: JSONL log to rivas-debug.jsonl + visual overlay annotations
-    #[arg(long)]
+    /// Outline every block and graphic with its size, for debugging layout
+    #[arg(long, alias = "debug-annotations")]
     debug: bool,
-    /// Debug JSON logging only — writes rivas-debug.jsonl without visual overlays
-    #[arg(long)]
-    debug_json_only: bool,
-    /// Show debug layout annotations (visual overlay boxes). Can combine with --debug or --debug-json-only
-    #[arg(long)]
-    debug_annotations: bool,
     /// Math rendering mode. `unicode` (default) shows formulas as Unicode
     /// glyphs that work in any terminal. `image` rasterizes them via the Kitty
     /// graphics protocol for pixel-perfect layout (needs Kitty/WezTerm/Ghostty/Rex).
@@ -108,16 +111,6 @@ struct Cli {
     /// Where to write the export (default: next to the source file)
     #[arg(short, long)]
     output: Option<PathBuf>,
-}
-
-/// Whether debug JSON logging is enabled (from --debug or --debug-json-only)
-fn debug_json_enabled(cli: &Cli) -> bool {
-    cli.debug || cli.debug_json_only
-}
-
-/// Whether visual debug annotations should be shown
-fn debug_annotations_enabled(cli: &Cli) -> bool {
-    cli.debug_annotations || cli.debug
 }
 
 fn find_initial_file_in_dir(dir: &std::path::Path) -> (Option<PathBuf>, String) {
@@ -182,7 +175,7 @@ fn main() -> Result<()> {
             theme::names().collect::<Vec<_>>().join(", ")
         );
     }
-    debug::init(debug_json_enabled(&cli), debug_annotations_enabled(&cli));
+    debug::set_annotations(cli.debug);
     crate::assets::math::set_math_mode(cli.math);
 
     let (mut content, mut file_path, base_dir, initial_show_tree) = match &cli.file {
@@ -193,7 +186,7 @@ fn main() -> Result<()> {
                 let (file, text) = find_initial_file_in_dir(&canon);
                 (text, file, canon, true)
             } else if path.exists() {
-                let text = fs::read_to_string(path)?;
+                let text = filetype::read_editable(path)?;
                 // A bare file name has an empty parent: that's the current folder.
                 let parent = path
                     .parent()
@@ -201,6 +194,8 @@ fn main() -> Result<()> {
                     .unwrap_or_else(|| std::path::Path::new("."));
                 let canon_dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
                 (text, Some(path.clone()), canon_dir, false)
+            } else if filetype::is_picture(path) {
+                anyhow::bail!("Image not found: {}", path.display());
             } else {
                 // Create the file (and parent directories) if it doesn't exist
                 if let Some(parent) = path.parent() {
@@ -242,13 +237,7 @@ fn main() -> Result<()> {
         (None, Some(h)) => output::capabilities::override_cell_size(8, h),
         (None, None) => {}
     }
-    let _caps = output::capabilities::TermCaps::detect()?;
-    debug::log_event(&debug::DebugEvent::TermCaps {
-        ts: debug::elapsed_ms(),
-        cell_w: _caps.cell_w_px,
-        cell_h: _caps.cell_h_px,
-        overridden: cli.cell_width.is_some() || cli.cell_height.is_some(),
-    });
+    output::capabilities::TermCaps::detect()?;
     if cli.force_kitty {
         output::capabilities::force_kitty();
     }
@@ -266,7 +255,7 @@ fn main() -> Result<()> {
     }
 
     let current_file_path = Arc::new(Mutex::new(file_path.clone()));
-    let current_content = Arc::new(Mutex::new(content.clone()));
+    let current_content = Arc::new(Mutex::new(Arc::new(content.clone())));
     let action = Arc::new(Mutex::new(AppAction::Quit));
 
     loop {
@@ -279,8 +268,6 @@ fn main() -> Result<()> {
                 initial_show_tree: initial_show_tree,
                 content: content.as_str(),
                 action: action.clone(),
-                debug: debug_json_enabled(&cli),
-                debug_annotations: debug_annotations_enabled(&cli),
                 current_file_path: current_file_path.clone(),
                 current_content: current_content.clone(),
             ))
@@ -292,23 +279,17 @@ fn main() -> Result<()> {
             AppAction::Quit => break,
             AppAction::SearchFile => {
                 file_path = current_file_path.lock().unwrap().clone();
-                content = current_content.lock().unwrap().clone();
+                content = current_content.lock().unwrap().to_string();
                 if let Some(selected) = run_fuzzy_finder() {
                     // Auto-save current file if it exists and content is modified
                     if let Some(ref path) = file_path {
-                        if path.is_file() {
-                            if let Ok(on_disk) = fs::read_to_string(path) {
-                                if on_disk != content {
-                                    let _ = fs::write(path, &content);
-                                }
-                            }
-                        }
+                        auto_save(path, &content);
                     }
-                    if let Ok(new_content) = fs::read_to_string(&selected) {
+                    if let Ok(new_content) = filetype::read_editable(&selected) {
                         content = new_content.clone();
                         file_path = Some(selected.clone());
                         *current_file_path.lock().unwrap() = Some(selected);
-                        *current_content.lock().unwrap() = new_content;
+                        *current_content.lock().unwrap() = Arc::new(new_content);
                     }
                 }
             }
@@ -325,29 +306,25 @@ struct AppProps<'a> {
     initial_show_tree: bool,
     content: &'a str,
     action: Arc<Mutex<AppAction>>,
-    debug: bool,
-    debug_annotations: bool,
     current_file_path: Arc<Mutex<Option<PathBuf>>>,
-    current_content: Arc<Mutex<String>>,
+    current_content: Arc<Mutex<Arc<String>>>,
 }
 
 #[component]
 fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (width, height) = hooks.use_terminal_size();
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context_mut::<SystemContext>();
     let should_exit = hooks.use_state(|| false);
-    let content = hooks.use_state(|| props.content.to_string());
+    let content = hooks.use_state(|| Arc::new(props.content.to_string()));
     let current_path = hooks.use_state(|| props.file_path.clone());
     let path = {
         let p = current_path.read().clone();
         p.unwrap_or_else(|| props.base_dir.clone())
     };
-    let mouse_captured = hooks.use_state(|| false);
     let cursor_offset = hooks.use_ref(|| 0usize);
     // Feedback for file-open actions (success or failure) shown in the bar.
     let status_msg = hooks.use_state(|| None::<(bool, String)>);
     // Notices are transient: clear each one a few seconds after it appears.
-    let notice_text = status_msg.read().as_ref().map(|(_, t)| t.clone());
     hooks.use_future({
         let mut status_msg = status_msg.clone();
         async move {
@@ -364,15 +341,22 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
             }
         }
     });
-    let _ = notice_text;
     // Tick counter used to drive re-renders while graphics are loading.
     // The future polls pending_graphics_count() every 100 ms and bumps the
     // counter whenever rendering is in progress so the status badge updates.
     let mut render_tick = hooks.use_state(|| 0u8);
+    // It keeps going briefly after the last one loads: showing a finished
+    // graphic takes a few more frames (measure, place, flush).
     hooks.use_future(async move {
+        let mut settle = 0u8;
         loop {
             smol::Timer::after(std::time::Duration::from_millis(100)).await;
             if graphics_manager::pending_graphics_count() > 0 {
+                settle = 5;
+            } else {
+                settle = settle.saturating_sub(1);
+            }
+            if settle > 0 || graphics_manager::has_pending_output() {
                 render_tick.set(render_tick.get().wrapping_add(1));
             }
         }
@@ -411,7 +395,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
         system.exit();
     }
 
-    system.set_mouse_capture(mouse_captured.get());
+    system.set_mouse_capture(false);
     // Flush any pending kitty graphic commands buffered by the background
     // graphics thread.  Must happen here (main render thread) so the writes
     // are atomic w.r.t. iocraft/crossterm output.
@@ -420,7 +404,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
     let on_change = {
         let content = content.clone();
         let shared = props.current_content.clone();
-        hooks.use_async_handler(move |next_content: String| {
+        hooks.use_async_handler(move |next_content: Arc<String>| {
             let mut content = content.clone();
             let shared = shared.clone();
             async move {
@@ -459,6 +443,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
                 match switch_file(&old_path, &path, &buffer) {
                     Ok(text) => {
                         *shared_path.lock().unwrap() = Some(path.clone());
+                        let text = Arc::new(text);
                         *shared_content.lock().unwrap() = text.clone();
                         content.set(text);
                         current_path.set(Some(path.clone()));
@@ -469,7 +454,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
                         }
                     }
                     Err(_) => {
-                        status_msg.set(Some((false, format!("✗ Not a text file: {name}"))));
+                        status_msg.set(Some((false, format!("✗ Cannot open: {name}"))));
                     }
                 }
             }
@@ -514,11 +499,7 @@ fn App<'a>(props: &AppProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'stat
                 initial_show_tree: Some(props.initial_show_tree),
                 viewport_height: height as u32,
                 viewport_width: width as u32,
-                keyboard_navigation: Some(true),
-                follow_ref: None,
                 cursor_offset: Some(cursor_offset),
-                debug: props.debug,
-                debug_annotations: props.debug_annotations,
                 on_change,
                 on_quit,
                 on_open_file,
@@ -601,4 +582,25 @@ fn run_fuzzy_finder() -> Option<PathBuf> {
 
     let selected = output.selected_items.first()?;
     Some(PathBuf::from(selected.output().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_files_never_writes_pictures() {
+        let dir = std::env::temp_dir().join(format!("rivas_switch_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (png, md) = (dir.join("a.png"), dir.join("b.md"));
+        // Valid UTF-8, so only the file type protects it.
+        fs::write(&png, "image bytes").unwrap();
+        fs::write(&md, "old").unwrap();
+
+        assert_eq!(switch_file(&md, &png, "new").unwrap(), "");
+        assert_eq!(fs::read_to_string(&md).unwrap(), "new");
+        assert_eq!(switch_file(&png, &md, "").unwrap(), "new");
+        assert_eq!(fs::read_to_string(&png).unwrap(), "image bytes");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

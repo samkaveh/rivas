@@ -122,15 +122,7 @@ pub fn run_server(
         base_url.clone()
     };
 
-    println!("\x1b[1;34m╔══════════════════════════════════════════════════════════════════════╗\x1b[0m");
-    println!("\x1b[1;34m║\x1b[0m                       \x1b[1;37mR I V A S   S E R V E\x1b[0m                          \x1b[1;34m║\x1b[0m");
-    println!("\x1b[1;34m╠══════════════════════════════════════════════════════════════════════╣\x1b[0m");
-    println!("\x1b[1;34m║\x1b[0m  \x1b[1;32mWorkspace\x1b[0m : {:<54}\x1b[1;34m║\x1b[0m", truncate_str(&root_dir.display().to_string(), 54));
-    println!("\x1b[1;34m║\x1b[0m  \x1b[1;36mLocal URL\x1b[0m : {:<54}\x1b[1;34m║\x1b[0m", truncate_str(&target_url, 54));
-    println!("\x1b[1;34m║\x1b[0m  \x1b[1;33mLive Sync\x1b[0m : \x1b[32menabled\x1b[0m (hot reload on save)                           \x1b[1;34m║\x1b[0m");
-    println!("\x1b[1;34m║\x1b[0m                                                                      \x1b[1;34m║\x1b[0m");
-    println!("\x1b[1;34m║\x1b[0m  \x1b[90mPress Ctrl+C to stop the server\x1b[0m                                     \x1b[1;34m║\x1b[0m");
-    println!("\x1b[1;34m╚══════════════════════════════════════════════════════════════════════╝\x1b[0m");
+    print!("{}", serve_banner(&root_dir.display().to_string(), &target_url));
 
     if open_browser {
         open_in_browser(&target_url);
@@ -186,12 +178,36 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(name, "localhost" | "127.0.0.1" | "[::1]")
 }
 
-fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() > max_len {
-        format!("...{}", &s[s.len().saturating_sub(max_len - 3)..])
-    } else {
-        s.to_string()
+/// The box `rivas serve` prints. It is as wide as its longest line, so the
+/// right border always lines up and the URL is never cut off.
+fn serve_banner(workspace: &str, url: &str) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let rows = [
+        ("1;32", "Workspace", workspace),
+        ("1;36", "Local URL", url),
+        ("1;33", "Live Sync", "enabled (hot reload on save)"),
+    ];
+    let title = "R I V A S   S E R V E";
+    let hint = "Press Ctrl+C to stop the server";
+    // Label, " : " and value, with two spaces of padding on both sides.
+    let row_width = |value: &str| 2 + 9 + 3 + value.width() + 2;
+    let inner = rows.iter().map(|r| row_width(r.2)).max().unwrap_or(0).max(60);
+
+    let rule = |l: &str, r: &str| format!("\x1b[1;34m{l}{}{r}\x1b[0m\n", "═".repeat(inner));
+    let line = |styled: String, width: usize| {
+        let pad = " ".repeat(inner - width);
+        format!("\x1b[1;34m║\x1b[0m{styled}{pad}\x1b[1;34m║\x1b[0m\n")
+    };
+    let left = (inner - title.len()) / 2;
+    let mut out = rule("╔", "╗");
+    out += &line(format!("{}\x1b[1;37m{title}\x1b[0m", " ".repeat(left)), left + title.len());
+    out += &rule("╠", "╣");
+    for (color, label, value) in rows {
+        out += &line(format!("  \x1b[{color}m{label}\x1b[0m : {value}  "), row_width(value));
     }
+    out += &line(String::new(), 0);
+    out += &line(format!("  \x1b[90m{hint}\x1b[0m"), 2 + hint.len());
+    out + &rule("╚", "╝")
 }
 
 fn bind_listener(host: &str, start_port: u16) -> Result<(TcpListener, u16)> {
@@ -925,6 +941,21 @@ fn url_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_banner_lines_are_equally_wide() {
+        use unicode_width::UnicodeWidthStr;
+        let long = format!("/home/日本語/{}", "folder/".repeat(20));
+        for path in ["/tmp", long.as_str()] {
+            let banner = serve_banner(path, "http://localhost:3000/view/README.md");
+            let widths: Vec<usize> = banner
+                .lines()
+                .map(|l| l.split('\x1b').map(|p| p.split_once('m').map_or(p, |(_, t)| t).width()).sum())
+                .collect();
+            assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+            assert!(banner.contains(path));
+        }
+    }
 
     #[test]
     fn test_url_decode() {

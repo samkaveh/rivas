@@ -98,7 +98,9 @@ pub fn handle_normal(s: &mut EditorState, code: KeyCode, ctrl: bool) -> bool {
             }
             'Z' => {
                 if code == KeyCode::Char('Z') {
-                    let _ = std::fs::write(&s.filename, s.buf.to_text());
+                    if !s.is_picture() {
+                        let _ = std::fs::write(&s.filename, s.buf.to_text());
+                    }
                     return true;
                 }
                 if code == KeyCode::Char('Q') {

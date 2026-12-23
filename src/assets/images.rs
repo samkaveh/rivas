@@ -1,13 +1,17 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Cursor, Seek};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, ImageDecoder, ImageEncoder};
+use image::{AnimationDecoder, ImageEncoder};
 
 const MAX_GIF_FRAMES: usize = 60;
+
+/// Receives the first frame of an animation.
+pub type Preview<'a> = &'a mut dyn FnMut(&ImageData);
 
 use crate::assets::asset_cache::AssetCache;
 pub use crate::assets::asset_cache::ImageData;
@@ -54,8 +58,9 @@ fn is_svg_ext(path: &str) -> bool {
 ///
 /// For local files, the cache key includes the file modification time for invalidation.
 /// Supports PNG, JPEG, GIF (animated, up to 60 frames), and SVG (rasterized via `resvg`).
-/// `max_width` scales the image to fit within the given pixel width.
-pub fn load_image(url: &str, base_dir: Option<&Path>, max_width: u32) -> Result<ImageData> {
+/// `max_width` scales the image to fit within the given pixel width. Animations
+/// take a while: `preview` gets their first frame before the rest is ready.
+pub fn load_image(url: &str, base_dir: Option<&Path>, max_width: u32, preview: Preview) -> Result<ImageData> {
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
     if let Some(base) = base_dir {
@@ -79,17 +84,17 @@ pub fn load_image(url: &str, base_dir: Option<&Path>, max_width: u32) -> Result<
     }
 
     let image_data = if url.starts_with("http://") || url.starts_with("https://") {
-        load_remote_image(url, max_width)?
+        load_remote_image(url, max_width, preview)?
     } else {
         let path = resolve_path(url, base_dir)?;
-        load_local_image(&path, max_width)?
+        load_local_image(&path, max_width, preview)?
     };
 
     IMAGE_CACHE.insert(cache_key, image_data.clone());
     Ok(image_data)
 }
 
-fn load_local_image(path: &Path, max_width: u32) -> Result<ImageData> {
+fn load_local_image(path: &Path, max_width: u32, preview: Preview) -> Result<ImageData> {
     let path_str = path.to_string_lossy();
 
     if is_svg_ext(&path_str) {
@@ -98,14 +103,14 @@ fn load_local_image(path: &Path, max_width: u32) -> Result<ImageData> {
         return svg_to_png(&svg, max_width);
     }
 
-    if path_str.ends_with(".gif") {
-        return load_gif_frames(path, max_width);
+    if path_str.to_lowercase().ends_with(".gif") {
+        return load_gif(&std::fs::read(path)?, max_width, preview);
     }
 
     load_static_png(path, max_width)
 }
 
-fn load_remote_image(url: &str, max_width: u32) -> Result<ImageData> {
+fn load_remote_image(url: &str, max_width: u32, preview: Preview) -> Result<ImageData> {
     let response = ureq::get(url)
         .call()
         .context(format!("Failed to download {url}"))?;
@@ -128,7 +133,7 @@ fn load_remote_image(url: &str, max_width: u32) -> Result<ImageData> {
     }
 
     if content_type.contains("image/gif") || url.to_lowercase().ends_with(".gif") {
-        return load_gif_frames_from_bytes(&bytes, max_width);
+        return load_gif(&bytes, max_width, preview);
     }
 
     load_static_from_bytes(&bytes, max_width)
@@ -162,81 +167,157 @@ fn encode_static(img: image::RgbaImage, max_width: u32) -> Result<ImageData> {
 }
 
 fn load_static_png(path: &Path, max_width: u32) -> Result<ImageData> {
-    let img = image::open(path)?.to_rgba8();
-    encode_static(img, max_width)
+    let bytes = std::fs::read(path)?;
+    if let Some(png) = ready_png(&bytes, max_width) {
+        return Ok(png);
+    }
+    // Like the terminal's own check, by extension first.
+    let img = match image::ImageFormat::from_path(path) {
+        Ok(format) => image::load_from_memory_with_format(&bytes, format)?,
+        Err(_) => image::load_from_memory(&bytes)?,
+    };
+    encode_static(img.to_rgba8(), max_width)
+}
+
+/// A complete, ordinary PNG that needs no scaling: the terminal can take the
+/// file as it is, without decoding and encoding it here.
+fn ready_png(bytes: &[u8], max_width: u32) -> Option<ImageData> {
+    let header = bytes.get(..29)?;
+    if !header.starts_with(b"\x89PNG\r\n\x1a\n") || !bytes.ends_with(b"IEND\xae\x42\x60\x82") {
+        return None;
+    }
+    let number = |at: usize| u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+    let (width, height, bit_depth, interlaced) = (number(16), number(20), header[24], header[28] != 0);
+    (bit_depth == 8 && !interlaced && width > 0 && height > 0 && width <= max_width)
+        .then(|| ImageData::Png(bytes.to_vec(), width, height))
 }
 
 fn load_static_from_bytes(bytes: &[u8], max_width: u32) -> Result<ImageData> {
+    if let Some(png) = ready_png(bytes, max_width) {
+        return Ok(png);
+    }
     let img = image::load_from_memory(bytes)?.to_rgba8();
     encode_static(img, max_width)
 }
 
-fn load_gif_frames(path: &Path, max_width: u32) -> Result<ImageData> {
-    let file = std::fs::File::open(path)?;
-    let decoder = GifDecoder::new(BufReader::new(file))?;
-    process_gif_frames(decoder, max_width)
-}
-
-fn load_gif_frames_from_bytes(bytes: &[u8], max_width: u32) -> Result<ImageData> {
-    let decoder = GifDecoder::new(BufReader::new(Cursor::new(bytes)))?;
-    process_gif_frames(decoder, max_width)
-}
-
-fn process_gif_frames<R: BufRead + Seek>(
-    decoder: GifDecoder<R>,
-    max_width: u32,
-) -> Result<ImageData> {
-    let (orig_w, orig_h) = decoder.dimensions();
-    let raw_frames = decoder.into_frames().collect_frames()?;
-
-    let total = raw_frames.len();
-
-    let selected: Vec<usize> = if total > MAX_GIF_FRAMES {
-        (0..MAX_GIF_FRAMES)
-            .map(|i| (i * total) / MAX_GIF_FRAMES)
-            .collect()
-    } else {
-        (0..total).collect()
+/// Number of frames in a GIF, from its structure alone (nothing is decoded).
+fn count_gif_frames(bytes: &[u8]) -> usize {
+    let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    let Ok(mut decoder) = options.read_info(bytes) else {
+        return 0;
     };
-
-    if selected.is_empty() {
-        bail!("No frames in GIF");
+    let mut count = 0;
+    while let Ok(Some(_)) = decoder.next_frame_info() {
+        count += 1;
     }
+    count
+}
 
-    let ((out_w, out_h), scale) = if orig_w > max_width {
-        let s = max_width as f32 / orig_w as f32;
-        ((max_width, (orig_h as f32 * s) as u32), s)
-    } else {
-        ((orig_w, orig_h), 1.0)
+/// Loads a GIF, hands its first frame to `preview` as soon as it is ready, and
+/// returns all frames (at most [`MAX_GIF_FRAMES`], spread over the animation).
+fn load_gif(bytes: &[u8], max_width: u32, preview: Preview) -> Result<ImageData> {
+    let total = count_gif_frames(bytes);
+    let wanted = total.min(MAX_GIF_FRAMES);
+    // Frames build on each other, so they are decoded in order. Scaling and
+    // encoding take most of the time and run on the other cores.
+    let mut frames = GifDecoder::new(Cursor::new(bytes))?.into_frames();
+    let first = frames.next().context("No frames in GIF")??;
+    let first_delay = delay_ms(&first);
+    let still = encode_static(first.into_buffer(), max_width)?;
+    if wanted < 2 {
+        return Ok(still);
+    }
+    preview(&still);
+    let ImageData::Png(first_png, width, height) = still else {
+        bail!("GIF frame was not encoded as PNG");
     };
 
-    let mut frames = Vec::with_capacity(selected.len());
-    for idx in &selected {
-        let frame = &raw_frames[*idx];
-        let (numer, denom) = frame.delay().numer_denom_ms();
-        let delay_ms = if denom > 0 { numer / denom } else { 0 };
-        let mut rgba = frame.clone().into_buffer();
-
-        if scale != 1.0 {
-            rgba =
-                image::imageops::resize(&rgba, out_w, out_h, image::imageops::FilterType::Lanczos3);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2)).clamp(1, 8);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, u32, image::RgbaImage)>(workers);
+    let rx = Mutex::new(rx);
+    let encoded = Mutex::new(vec![(0, first_png, first_delay)]);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok((slot, delay, frame)) = next else { break };
+                    if let Ok(ImageData::Png(png, ..)) = encode_static(frame, max_width) {
+                        encoded.lock().unwrap().push((slot, png, delay));
+                    }
+                }
+            });
         }
-
-        let mut png_buf = Vec::new();
-        let encoder = image::codecs::png::PngEncoder::new(&mut png_buf);
-        encoder.write_image(rgba.as_raw(), out_w, out_h, image::ExtendedColorType::Rgba8)?;
-
-        frames.push((png_buf, delay_ms));
-    }
-
-    if frames.len() <= 1 {
-        let (data, _) = frames.into_iter().next().unwrap_or_default();
-        return Ok(ImageData::Png(data, out_w, out_h));
-    }
-
+        let mut slot = 1;
+        for (i, frame) in (1..).zip(frames) {
+            // A damaged file still shows the frames before the damage.
+            let Ok(frame) = frame else { break };
+            if i == slot * total / wanted {
+                let _ = tx.send((slot, delay_ms(&frame), frame.into_buffer()));
+                slot += 1;
+                if slot == wanted {
+                    break;
+                }
+            }
+        }
+        drop(tx);
+    });
+    let mut encoded = encoded.into_inner().unwrap();
+    encoded.sort_by_key(|(slot, ..)| *slot);
     Ok(ImageData::Gif {
-        frames,
-        width: out_w,
-        height: out_h,
+        frames: encoded.into_iter().map(|(_, png, delay)| (png, delay)).collect(),
+        width,
+        height,
     })
+}
+
+fn delay_ms(frame: &image::Frame) -> u32 {
+    let (numer, denom) = frame.delay().numer_denom_ms();
+    if denom > 0 { numer / denom } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gif(frames: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for i in 0..frames {
+            let pixel = image::Rgba([(i * 2) as u8, 0, 0, 255]);
+            encoder.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(8, 4, pixel))).unwrap();
+        }
+        drop(encoder);
+        bytes
+    }
+
+    #[test]
+    fn long_gifs_are_sampled_in_order_after_a_preview() {
+        let mut previews = Vec::new();
+        let data = load_gif(&gif(120), 100, &mut |p| previews.push(p.clone())).unwrap();
+        let ImageData::Gif { frames, width: 8, height: 4 } = data else { panic!("not animated") };
+        let reds: Vec<u8> = frames
+            .iter()
+            .map(|(png, _)| image::load_from_memory(png).unwrap().to_rgba8().get_pixel(0, 0)[0])
+            .collect();
+        // Every second of 120 frames, whose red value is twice their number.
+        assert_eq!(reds.len(), MAX_GIF_FRAMES);
+        assert!(reds.iter().enumerate().all(|(i, &r)| r.abs_diff(4 * i as u8) <= 2), "{reds:?}");
+        assert!(matches!(&previews[..], [ImageData::Png(png, 8, 4)] if *png == frames[0].0));
+    }
+
+    #[test]
+    fn single_frame_gif_is_a_still() {
+        let data = load_gif(&gif(1), 100, &mut |_| panic!("no preview")).unwrap();
+        assert!(matches!(data, ImageData::Png(_, 8, 4)));
+    }
+
+    #[test]
+    fn png_files_that_fit_are_sent_unchanged() {
+        let ImageData::Png(png, ..) = encode_static(image::RgbaImage::new(20, 10), 100).unwrap() else { panic!() };
+        assert!(matches!(load_static_from_bytes(&png, 20).unwrap(), ImageData::Png(p, 20, 10) if p == png));
+        assert!(matches!(load_static_from_bytes(&png, 10).unwrap(), ImageData::Png(_, 10, 5)));
+        assert!(load_static_from_bytes(&png[..png.len() - 20], 20).is_err());
+    }
 }

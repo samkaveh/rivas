@@ -815,14 +815,15 @@ pub fn changes(dir: &Path) -> Result<Vec<Change>, String> {
 }
 
 /// The changed file after (or before) `current` among those under `dir`,
-/// wrapping around. Deleted files are skipped: there is nothing to open.
+/// wrapping around. Deleted files are skipped (there is nothing to open), and
+/// so are pictures (there are no lines to compare).
 pub fn adjacent_change(dir: &Path, current: &Path, forward: bool) -> Result<PathBuf, String> {
     let root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let current = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
     let files: Vec<PathBuf> = changes(&root)?
         .into_iter()
         .map(|c| root.join(c.rel))
-        .filter(|p| p.is_file())
+        .filter(|p| p.is_file() && !crate::filetype::is_picture(p))
         .collect();
     // `changes` is sorted by path, so an unchanged `current` still has a
     // well-defined neighbour on each side.

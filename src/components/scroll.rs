@@ -1,4 +1,8 @@
-use crate::document::model::{Block, inlines_to_text};
+use crate::components::footnote_block::label_width;
+use crate::components::list_block::marker_width;
+use crate::components::quote_block::QUOTE_INDENT;
+use crate::components::table_block::{cell_images, image_viewport_width};
+use crate::document::model::{Block, inlines_to_text, TableCell};
 use crate::document::parser::parse_html_fragment;
 use crate::output::graphics_manager::IMAGE_HEIGHT_CACHE;
 use crate::theme;
@@ -17,6 +21,30 @@ fn wrapped_rows(text: &str, wrap_width: usize) -> u32 {
                 .max(1)
         })
         .sum()
+}
+
+/// Rows one line takes with the word wrapping it is really drawn with. Source
+/// files rely on this being exact: whole chunks are replaced by spacers.
+fn word_wrapped_rows(line: &str, wrap_width: usize) -> u32 {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{BuildHasher, RandomState};
+    // Measuring is slow next to a lookup, and every edit asks for all lines.
+    thread_local! {
+        static ROWS: RefCell<(RandomState, HashMap<u64, u32>)> = RefCell::default();
+    }
+    if UnicodeWidthStr::width(line) <= wrap_width {
+        return 1;
+    }
+    ROWS.with_borrow_mut(|(hasher, rows)| {
+        if rows.len() > 100_000 {
+            rows.clear();
+        }
+        *rows.entry(hasher.hash_one((line, wrap_width))).or_insert_with(|| {
+            use iocraft::prelude::*;
+            element!(Text(content: line, wrap: TextWrap::Wrap)).measure(Some(wrap_width)).1.max(1) as u32
+        })
+    })
 }
 
 /// Describes a user-initiated scroll action from a key press.
@@ -180,14 +208,18 @@ impl Viewport {
         }
     }
 
+    /// The viewport for content indented by `cols`, so pictures and tables in
+    /// it fit the columns that are left.
+    pub fn inset(&self, cols: u32) -> Self {
+        Self {
+            width: self.width.map(|w| w.saturating_sub(cols)),
+            ..self.clone()
+        }
+    }
+
     /// Returns the viewport height in lines, defaulting to 24.
     pub fn height(&self) -> u32 {
         self.height.unwrap_or(24)
-    }
-
-    /// Returns the viewport width in columns, defaulting to 80.
-    pub fn width(&self) -> u32 {
-        self.width.unwrap_or(80)
     }
 }
 /// Vertical space (in rows) inserted *after* `block` when it is followed by
@@ -238,11 +270,19 @@ pub fn estimate_block_height(block: &Block, content: &str, vw: Option<u32>) -> u
         Block::Source { lines, .. } => lines
             .iter()
             .map(|spans| {
+                // Most lines fit: a string is never wider than its bytes.
+                let bytes: usize = spans.iter().map(|(t, _)| t.len()).sum();
+                if bytes <= wrap_width {
+                    return 1;
+                }
                 let text: String = spans.iter().map(|(t, _)| t.as_str()).collect();
                 // Long lines render clipped, plus a short marker.
                 match crate::components::raw_buffer::display_window(&text, None) {
-                    Some((a, b)) => wrapped_rows(&format!("{} … 99.9 MB more on this line", &text[a..b]), wrap_width),
-                    None => wrapped_rows(&text, wrap_width).max(1),
+                    Some((a, b)) => {
+                        let (_, more) = crate::components::raw_buffer::clip_markers(text.len(), a, b);
+                        word_wrapped_rows(&format!("{}{}", &text[a..b], more.unwrap_or_default()), wrap_width)
+                    }
+                    None => word_wrapped_rows(&text, wrap_width),
                 }
             })
             .sum(),
@@ -261,8 +301,22 @@ pub fn estimate_block_height(block: &Block, content: &str, vw: Option<u32>) -> u
                 .unwrap_or(10)
         }
         // Top border + header + separator + rows + bottom border.
-        Block::Table { rows, .. } => rows.len() as u32 + 4,
-        Block::List { items, .. } => items
+        // A row with pictures is as tall as the tallest one.
+        Block::Table { headers, rows, .. } => {
+            let image_vw = image_viewport_width(vw, headers.len());
+            let row_height = |row: &Vec<TableCell>| {
+                row.iter()
+                    .flat_map(|cell| cell_images(&cell.content))
+                    .filter_map(|(_, url)| IMAGE_HEIGHT_CACHE.get(&format!("{image_vw}:{url}")))
+                    .map(|(_, rows)| rows)
+                    .max()
+                    .unwrap_or(1)
+            };
+            rows.iter().map(row_height).sum::<u32>() + 4
+        }
+        Block::List { ordered, start, items, .. } => {
+            let vw = vw.map(|w| w.saturating_sub(marker_width(*ordered, *start, items.len())));
+            items
             .iter()
             .map(|item| {
                 // Items stack tightly; each item's blocks sit next to the
@@ -274,8 +328,14 @@ pub fn estimate_block_height(block: &Block, content: &str, vw: Option<u32>) -> u
                     .max(1)
             })
             .sum::<u32>()
-            .max(items.len() as u32),
-        Block::Quote { children, .. } | Block::FootnoteDefinition { children, .. } => {
+            .max(items.len() as u32)
+        }
+        Block::Quote { children, .. } => {
+            let vw = vw.map(|w| w.saturating_sub(QUOTE_INDENT));
+            estimate_blocks_height(children, content, vw, false).max(1)
+        }
+        Block::FootnoteDefinition { label, children, .. } => {
+            let vw = vw.map(|w| w.saturating_sub(label_width(label)));
             estimate_blocks_height(children, content, vw, false).max(1)
         }
         Block::ThematicBreak { .. } => 1,
@@ -423,7 +483,7 @@ pub fn compute_scroll_into_view_target(
 /// Like [`compute_visible_range`] but enforces a minimum block count
 /// threshold (500) below which all blocks are rendered without
 /// virtualization. Also adjusts the range to ensure the cursor block
-/// is always visible.
+/// is always visible. `exact` heights (source files) need no such threshold.
 pub fn visible_range_with_cursor(
     scroll_offset: u32,
     viewport_h: u32,
@@ -431,12 +491,13 @@ pub fn visible_range_with_cursor(
     heights: &[u32],
     block_count: usize,
     cursor_block_idx: usize,
+    exact: bool,
 ) -> (usize, usize) {
     if block_count == 0 {
         return (0, 0);
     }
     const VIRTUALIZE_THRESHOLD: usize = 500;
-    let (first_visible, last_visible) = if block_count > VIRTUALIZE_THRESHOLD {
+    let (first_visible, last_visible) = if exact || block_count > VIRTUALIZE_THRESHOLD {
         compute_visible_range(scroll_offset, viewport_h, buffer, heights, block_count)
     } else {
         (0, block_count)
@@ -473,6 +534,22 @@ mod tests {
         assert_eq!(sp.y(15), 20);
     }
 
+    #[test]
+    fn estimates_use_the_size_pictures_have_where_they_are() {
+        use crate::components::table_block::image_viewport_width;
+        let height = |md: &str| {
+            estimate_blocks_height(&crate::document::parser::parse_markdown(md).blocks, md, Some(100), false)
+        };
+        let table = "| a | b |\n|--|--|\n| ![x](est-t.png) | text |\n| c | d |\n";
+        assert_eq!(height(table), 6);
+        let vw = image_viewport_width(Some(100), 2);
+        IMAGE_HEIGHT_CACHE.set(&format!("{vw}:est-t.png"), 40, 12);
+        assert_eq!(height(table), 4 + 12 + 1);
+
+        IMAGE_HEIGHT_CACHE.set(&format!("{}:est-q.png", 100 - QUOTE_INDENT), 40, 9);
+        assert_eq!(height("> ![x](est-q.png)\n"), 9);
+    }
+
     // ── Intent tests ──────────────────────────────────────────
 
     #[test]
@@ -490,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn intent_G_scrolls_to_bottom() {
+    fn intent_shift_g_scrolls_to_bottom() {
         let (intent, pending) = intent_from_key(KeyCode::Char('G'), false, false, false);
         assert_eq!(intent, ScrollIntent::ToBottom);
         assert!(!pending);
@@ -591,7 +668,7 @@ mod tests {
     #[test]
     fn visible_range_with_cursor_shows_all_below_threshold() {
         let heights: Vec<u32> = (0..=10).collect();
-        let (first, last) = visible_range_with_cursor(5, 10, 20, &heights, 10, 3);
+        let (first, last) = visible_range_with_cursor(5, 10, 20, &heights, 10, 3, false);
         assert_eq!(first, 0);
         assert_eq!(last, 10);
     }
@@ -603,7 +680,7 @@ mod tests {
             heights.push(i);
         }
         // Scroll past the cursor block so it would be off-screen
-        let (first, last) = visible_range_with_cursor(400, 10, 20, &heights, 500, 100);
+        let (first, last) = visible_range_with_cursor(400, 10, 20, &heights, 500, 100, false);
         assert!(first <= 100);
         assert!(last > 100);
     }
@@ -611,7 +688,7 @@ mod tests {
     #[test]
     fn visible_range_with_cursor_empty_returns_zero() {
         let heights = vec![0];
-        let (first, last) = visible_range_with_cursor(0, 10, 20, &heights, 0, 0);
+        let (first, last) = visible_range_with_cursor(0, 10, 20, &heights, 0, 0, false);
         assert_eq!(first, 0);
         assert_eq!(last, 0);
     }

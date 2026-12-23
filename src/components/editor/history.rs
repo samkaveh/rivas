@@ -72,17 +72,6 @@ impl History {
         Some(entry)
     }
 
-    /// Returns `true` if there are entries available to undo.
-    #[allow(dead_code)]
-    pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
-    }
-
-    /// Returns `true` if there are entries available to redo.
-    #[allow(dead_code)]
-    pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
 }
 
 /// Named registers for yank/paste operations, analogous to Vim's `"` register.
@@ -101,7 +90,8 @@ impl Registers {
     pub fn new() -> Self {
         Self {
             map: HashMap::new(),
-            clipboard: Clipboard::new().ok(),
+            // Tests run in parallel and must not share (or overwrite) the real clipboard.
+            clipboard: if cfg!(test) { None } else { Clipboard::new().ok() },
         }
     }
 
