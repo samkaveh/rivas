@@ -34,6 +34,12 @@ impl KittyGraphic {
     }
 }
 
+/// Rows to crop from the top of a picture at row `y`. Pictures are never drawn
+/// on row 0, so one that starts there loses its first row instead of moving down.
+fn rows_above_screen(y: i32) -> i32 {
+    (1 - y).max(0)
+}
+
 /// Shared implementation behind every Kitty-graphics component (`KittyImage`,
 /// `KittyMath`, `KittyMermaid`): acquires/releases the terminal graphic when
 /// its key changes, polls the manager for dimensions and errors, places or
@@ -89,7 +95,9 @@ impl UseKittyGraphic for Hooks<'_, '_> {
             if !acquired_key.read().is_empty() {
                 release(acquired_key.read().clone());
             }
-            let mc = vw.saturating_sub(crate::theme::CONTENT_H_INSET).max(1);
+            // One column short of the box: a picture that fills it exactly makes
+            // the layout engine mismeasure the text next to it (see `page`).
+            let mc = vw.saturating_sub(crate::theme::CONTENT_H_INSET + 1).max(1);
             let mr = vh.saturating_sub(crate::theme::CONTENT_V_INSET).max(1);
             let caps = caps_cache.read().clone().unwrap_or_default();
             let max_w =
@@ -138,7 +146,7 @@ impl UseKittyGraphic for Hooks<'_, '_> {
                 let visible_cols = img_cols.min(term_width as i32 - x).max(0);
                 let visible_rows = img_rows.min(term_height as i32 - y - 3).max(0);
 
-                let top_clip_rows = if y < 0 { (-y + 1).min(img_rows) } else { 0 };
+                let top_clip_rows = rows_above_screen(y).min(img_rows);
                 let actual_vis_rows = (visible_rows - top_clip_rows).max(0);
                 let render_y = if y < 1 { 1 } else { y };
 
@@ -171,6 +179,19 @@ impl UseKittyGraphic for Hooks<'_, '_> {
             rows: *rows.read(),
             declared_rows,
             error: error_msg.read().clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cropping_never_moves_a_picture() {
+        for y in -5..5 {
+            // Drawn from row `y.max(1)`, showing the picture from the crop on.
+            assert_eq!(y.max(1) - rows_above_screen(y), y);
         }
     }
 }

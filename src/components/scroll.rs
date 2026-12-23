@@ -1,4 +1,8 @@
-use crate::document::model::{Block, inlines_to_text};
+use crate::components::footnote_block::label_width;
+use crate::components::list_block::marker_width;
+use crate::components::quote_block::QUOTE_INDENT;
+use crate::components::table_block::{cell_images, image_viewport_width};
+use crate::document::model::{Block, inlines_to_text, TableCell};
 use crate::document::parser::parse_html_fragment;
 use crate::output::graphics_manager::IMAGE_HEIGHT_CACHE;
 use crate::theme;
@@ -204,6 +208,15 @@ impl Viewport {
         }
     }
 
+    /// The viewport for content indented by `cols`, so pictures and tables in
+    /// it fit the columns that are left.
+    pub fn inset(&self, cols: u32) -> Self {
+        Self {
+            width: self.width.map(|w| w.saturating_sub(cols)),
+            ..self.clone()
+        }
+    }
+
     /// Returns the viewport height in lines, defaulting to 24.
     pub fn height(&self) -> u32 {
         self.height.unwrap_or(24)
@@ -288,8 +301,22 @@ pub fn estimate_block_height(block: &Block, content: &str, vw: Option<u32>) -> u
                 .unwrap_or(10)
         }
         // Top border + header + separator + rows + bottom border.
-        Block::Table { rows, .. } => rows.len() as u32 + 4,
-        Block::List { items, .. } => items
+        // A row with pictures is as tall as the tallest one.
+        Block::Table { headers, rows, .. } => {
+            let image_vw = image_viewport_width(vw, headers.len());
+            let row_height = |row: &Vec<TableCell>| {
+                row.iter()
+                    .flat_map(|cell| cell_images(&cell.content))
+                    .filter_map(|(_, url)| IMAGE_HEIGHT_CACHE.get(&format!("{image_vw}:{url}")))
+                    .map(|(_, rows)| rows)
+                    .max()
+                    .unwrap_or(1)
+            };
+            rows.iter().map(row_height).sum::<u32>() + 4
+        }
+        Block::List { ordered, start, items, .. } => {
+            let vw = vw.map(|w| w.saturating_sub(marker_width(*ordered, *start, items.len())));
+            items
             .iter()
             .map(|item| {
                 // Items stack tightly; each item's blocks sit next to the
@@ -301,8 +328,14 @@ pub fn estimate_block_height(block: &Block, content: &str, vw: Option<u32>) -> u
                     .max(1)
             })
             .sum::<u32>()
-            .max(items.len() as u32),
-        Block::Quote { children, .. } | Block::FootnoteDefinition { children, .. } => {
+            .max(items.len() as u32)
+        }
+        Block::Quote { children, .. } => {
+            let vw = vw.map(|w| w.saturating_sub(QUOTE_INDENT));
+            estimate_blocks_height(children, content, vw, false).max(1)
+        }
+        Block::FootnoteDefinition { label, children, .. } => {
+            let vw = vw.map(|w| w.saturating_sub(label_width(label)));
             estimate_blocks_height(children, content, vw, false).max(1)
         }
         Block::ThematicBreak { .. } => 1,
@@ -499,6 +532,22 @@ mod tests {
         sp.update(10, 5);
         sp.update(20, 15);
         assert_eq!(sp.y(15), 20);
+    }
+
+    #[test]
+    fn estimates_use_the_size_pictures_have_where_they_are() {
+        use crate::components::table_block::image_viewport_width;
+        let height = |md: &str| {
+            estimate_blocks_height(&crate::document::parser::parse_markdown(md).blocks, md, Some(100), false)
+        };
+        let table = "| a | b |\n|--|--|\n| ![x](est-t.png) | text |\n| c | d |\n";
+        assert_eq!(height(table), 6);
+        let vw = image_viewport_width(Some(100), 2);
+        IMAGE_HEIGHT_CACHE.set(&format!("{vw}:est-t.png"), 40, 12);
+        assert_eq!(height(table), 4 + 12 + 1);
+
+        IMAGE_HEIGHT_CACHE.set(&format!("{}:est-q.png", 100 - QUOTE_INDENT), 40, 9);
+        assert_eq!(height("> ![x](est-q.png)\n"), 9);
     }
 
     // ── Intent tests ──────────────────────────────────────────

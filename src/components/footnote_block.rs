@@ -22,14 +22,19 @@ pub struct FootnoteBlockProps {
     pub reveal: Option<Reveal>,
 }
 
+/// Marker column sized to the label ("[^" + label + "] " + one cell gap), so
+/// longer names like `note` never overflow and wrap their closing bracket.
+pub fn label_width(label: &str) -> u32 {
+    (label.chars().count() + 5).max(6) as u32
+}
+
 /// Renders a footnote definition (`[^label]: ...`) with a dim marker and its
 /// body indented underneath.
 #[component]
 pub fn FootnoteBlock(props: &FootnoteBlockProps) -> impl Into<AnyElement<'static>> {
     let file_path = props.file_path.clone().unwrap_or_default();
-    // Marker column sized to the label ("[^" + label + "] " + one cell gap)
-    // so longer names like `note` never overflow and wrap their closing bracket.
-    let marker_width = (props.label.chars().count() + 5).max(6) as u32;
+    let marker_width = label_width(&props.label);
+    let viewport = props.viewport.as_ref().map(|v| v.inset(marker_width));
 
     let regions = props
         .reveal
@@ -50,7 +55,7 @@ pub fn FootnoteBlock(props: &FootnoteBlockProps) -> impl Into<AnyElement<'static
                     BlocksRenderer(
                         blocks: std::sync::Arc::new(props.children.get(1..).unwrap_or_default().to_vec()),
                         file_path: file_path,
-                        viewport: props.viewport.clone(),
+                        viewport: viewport.clone(),
                         reveal: rest_reveal,
                     )
                 }
@@ -61,14 +66,14 @@ pub fn FootnoteBlock(props: &FootnoteBlockProps) -> impl Into<AnyElement<'static
 
     element! {
         View(flex_direction: FlexDirection::Row) {
-            View(width: marker_width) {
+            View(width: marker_width, flex_shrink: 0.0) {
                 Text(content: format!("[^{}] ", props.label), color: theme::comment())
             }
-            View(flex_grow: 1.0, flex_direction: FlexDirection::Column) {
+            View(flex_grow: 1.0, flex_shrink: 1.0, flex_direction: FlexDirection::Column) {
                 BlocksRenderer(
                     blocks: std::sync::Arc::new(props.children.clone()),
                     file_path: file_path,
-                    viewport: props.viewport.clone(),
+                    viewport: viewport.clone(),
                     reveal: props.reveal.clone().map(|r| r.indented(marker_width)),
                 )
             }

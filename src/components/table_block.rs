@@ -1,12 +1,43 @@
 use crate::components::inline_renderer::render_inlines;
 use crate::components::reveal::{Reveal, SourceLines};
 use crate::components::scroll::Viewport;
-use crate::document::model::{Alignment, TableCell, inlines_to_text};
+use crate::document::model::{Alignment, Inline, TableCell, inlines_to_text};
+use crate::output::capabilities::has_kitty;
+use crate::output::graphics_manager::IMAGE_HEIGHT_CACHE;
 use crate::theme;
 use iocraft::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
+
+/// Room for the cells of a table: the text column without the table's border,
+/// and one column short of it (see `page` in `document.rs`).
+fn max_cells_width(viewport_width: Option<u32>) -> u32 {
+    let column = viewport_width.unwrap_or(100).saturating_sub(theme::CONTENT_H_INSET);
+    column.saturating_sub(3).max(20)
+}
+
+/// The viewport width to hand to pictures inside a table of `ncols` columns, so
+/// that they scale to their column instead of the page.
+pub fn image_viewport_width(viewport_width: Option<u32>, ncols: usize) -> u32 {
+    let column = (max_cells_width(viewport_width) / ncols.max(1) as u32).max(4);
+    // One cell of padding on each side, and the column pictures leave free.
+    column - 2 + 1 + theme::CONTENT_H_INSET
+}
+
+/// `(alt, url)` of all pictures in a cell.
+pub fn cell_images(content: &[Inline]) -> Vec<(&String, &String)> {
+    let mut images = Vec::new();
+    for inline in content {
+        match inline {
+            Inline::Image { alt, url } => images.push((alt, url)),
+            Inline::Bold(c) | Inline::Italic(c) | Inline::Strikethrough(c) | Inline::Underline(c)
+            | Inline::Link { text: c, .. } => images.extend(cell_images(c)),
+            _ => {}
+        }
+    }
+    images
+}
 
 /// Properties for the [`TableBlock`] component.
 #[derive(Default, Props)]
@@ -43,22 +74,34 @@ pub fn TableBlock(props: &TableBlockProps) -> impl Into<AnyElement<'static>> {
         .into_any();
     }
 
-    let max_table_width = props
-        .viewport
-        .as_ref()
-        .and_then(|v| v.width)
-        .unwrap_or(100)
-        .saturating_sub(6)
-        .max(20);
+    let max_table_width = max_cells_width(props.viewport.as_ref().and_then(|v| v.width));
     // Column widths use terminal display width (CJK/emoji count as 2 cells),
     // not char counts, otherwise borders misalign on wide glyphs. Each column
     // is sized dynamically to fit its widest cell (plus padding and one cell
     // of render slack) so content never wraps mid-word.
+    let max_col_width = (max_table_width / ncols as u32).max(4);
+    let image_vw = image_viewport_width(props.viewport.as_ref().and_then(|v| v.width), ncols);
     let cell_text = |cell: &TableCell| inlines_to_text(&cell.content);
+    // Pictures share the row with the other columns: a column is as wide as its
+    // widest picture (its full share until the picture has loaded).
+    let image_width = |cell: &TableCell| {
+        cell_images(&cell.content)
+            .iter()
+            .map(|(alt, url)| {
+                if !has_kitty() {
+                    UnicodeWidthStr::width(alt.as_str()) as u32 + 2 // the "▣ " label
+                } else {
+                    let size = IMAGE_HEIGHT_CACHE.get(&format!("{image_vw}:{url}"));
+                    size.map_or(max_col_width, |(cols, _)| cols)
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    };
     let mut col_natural: Vec<u32> = props
         .headers
         .iter()
-        .map(|cell| UnicodeWidthStr::width(cell_text(cell).as_str()) as u32)
+        .map(|cell| (UnicodeWidthStr::width(cell_text(cell).as_str()) as u32).max(image_width(cell)))
         .collect();
     let mut col_word: Vec<u32> = props
         .headers
@@ -74,7 +117,9 @@ pub fn TableBlock(props: &TableBlockProps) -> impl Into<AnyElement<'static>> {
     for row in &props.rows {
         for (i, cell) in row.iter().enumerate().take(ncols) {
             let text = cell_text(cell);
-            col_natural[i] = col_natural[i].max(UnicodeWidthStr::width(text.as_str()) as u32);
+            col_natural[i] = col_natural[i]
+                .max(UnicodeWidthStr::width(text.as_str()) as u32)
+                .max(image_width(cell));
             col_word[i] = col_word[i].max(
                 text.split_whitespace()
                     .map(|w| UnicodeWidthStr::width(w) as u32)
@@ -91,7 +136,6 @@ pub fn TableBlock(props: &TableBlockProps) -> impl Into<AnyElement<'static>> {
 
     // When the natural sizes overflow the viewport, clamp columns — but never
     // below their longest word (+padding), so words stay unbroken.
-    let max_col_width = (max_table_width / ncols as u32).max(4);
     for i in 0..ncols {
         let word_floor = (col_word[i] + CELL_PAD).min(max_col_width);
         col_widths[i] = col_widths[i].clamp(word_floor.max(4), max_col_width);
@@ -165,7 +209,7 @@ pub fn TableBlock(props: &TableBlockProps) -> impl Into<AnyElement<'static>> {
                 element! {
                     View(width: col_widths[i], justify_content: justify, padding_left: 1, padding_right: 1) {
                         View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap) {
-                            #(render_inlines(&cell.content, theme::fg(), true, Some(&props.file_path), props.viewport.as_ref().and_then(|v| v.height), props.viewport.as_ref().and_then(|v| v.width)))
+                            #(render_inlines(&cell.content, theme::fg(), true, Some(&props.file_path), props.viewport.as_ref().and_then(|v| v.height), Some(image_vw)))
                         }
                     }
                 }.into_any()
@@ -207,7 +251,7 @@ pub fn TableBlock(props: &TableBlockProps) -> impl Into<AnyElement<'static>> {
                             element! {
                                 View(width: col_widths[col_idx], justify_content: justify, padding_left: 1, padding_right: 1) {
                                     View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap) {
-                                        #(render_inlines(&cell.content, theme::fg(), false, Some(&props.file_path), props.viewport.as_ref().and_then(|v| v.height), props.viewport.as_ref().and_then(|v| v.width)))
+                                        #(render_inlines(&cell.content, theme::fg(), false, Some(&props.file_path), props.viewport.as_ref().and_then(|v| v.height), Some(image_vw)))
                                     }
                                 }
                             }.into_any()
@@ -228,5 +272,29 @@ pub fn TableBlock(props: &TableBlockProps) -> impl Into<AnyElement<'static>> {
         }
         .into_any(),
         None => table,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_fit_their_column() {
+        for vw in [40u32, 76, 100, 200] {
+            for ncols in 1..8usize {
+                let picture = image_viewport_width(Some(vw), ncols) - theme::CONTENT_H_INSET - 1;
+                let cells = max_cells_width(Some(vw)).max(4 * ncols as u32);
+                assert!((picture + 2) * ncols as u32 <= cells);
+            }
+        }
+    }
+
+    #[test]
+    fn finds_pictures_inside_links_and_emphasis() {
+        let image = |url: &str| Inline::Image { alt: String::new(), url: url.into() };
+        let cell = [image("a.png"), Inline::Bold(vec![Inline::Italic(vec![image("b.png")])])];
+        let urls: Vec<_> = cell_images(&cell).into_iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(urls, ["a.png", "b.png"]);
     }
 }

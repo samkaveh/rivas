@@ -1013,7 +1013,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                     scrollbar_thumb_color: Some(theme::dark_grey()),
                     scrollbar_track_color: Some(theme::bg()),
                 ) {
-                    View(width: 100pct, flex_direction: FlexDirection::Column, padding_left: pad_left, padding_right: pad_right, padding_top: 1, padding_bottom: 2) {
+                    #(Some(page(pad_left, col_w, pad_right, element! {
                     BlocksRenderer(
                         blocks,
                         content: current_content,
@@ -1023,7 +1023,7 @@ pub fn Document(props: &DocumentProps, mut hooks: Hooks) -> impl Into<AnyElement
                         editor_state: Some(editor_state.clone()),
                         scroll_handle: Some(scroll_handle.clone()),
                     )
-                    }
+                    }.into_any())))
                 }
             }
         }
@@ -1243,5 +1243,79 @@ fn display_path(file: &std::path::Path, base: Option<&std::path::Path>) -> Strin
     match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && text.starts_with(&home) => format!("~{}", &text[home.len()..]),
         _ => text,
+    }
+}
+
+/// The scrolled page: `content` in its text column between the side margins.
+///
+/// The widths are fixed, not flexible: the layout engine also measures flexible
+/// boxes at their narrowest, and if a picture or table makes that as wide as the
+/// real width, it reuses that height, with text wrapped at every word. The page
+/// would then scroll far past its end.
+fn page(
+    pad_left: u32,
+    col_w: u32,
+    pad_right: u32,
+    content: AnyElement<'static>,
+) -> AnyElement<'static> {
+    element! {
+        View(
+            width: pad_left + col_w + pad_right,
+            flex_shrink: 0.0,
+            flex_direction: FlexDirection::Column,
+            padding_left: pad_left,
+            padding_right: pad_right,
+            padding_top: 1,
+            padding_bottom: 2,
+        ) {
+            View(width: col_w, flex_shrink: 0.0, flex_direction: FlexDirection::Column) {
+                #(Some(content))
+            }
+        }
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Height the page gets inside a scroll pane, with a picture `width` wide.
+    fn page_height(width: u32) -> usize {
+        let lines = (0..10).map(|_| {
+            let words = (0..4).map(|_| element!(Text(content: "word ")));
+            element! {
+                View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap) { #(words) }
+            }
+        });
+        let content = element! {
+            View(flex_direction: FlexDirection::Column) {
+                #(lines)
+                View(flex_direction: FlexDirection::Column) {
+                    View(width, height: 20)
+                }
+            }
+        }
+        .into_any();
+        let pane = element! {
+            View(width: 118, height: 200) {
+                View(overflow: Overflow::Hidden, flex_grow: 1.0, height: 100pct) {
+                    View(position: Position::Absolute, top: 0, width: 100pct) {
+                        View(width: 100pct, border_style: BorderStyle::Single) {
+                            #(Some(page(11, 94, 11, content)))
+                        }
+                    }
+                }
+            }
+        }
+        .to_string();
+        pane.lines().position(|l| l.contains('└')).unwrap() - 1
+    }
+
+    #[test]
+    fn page_is_as_tall_as_its_content_next_to_wide_pictures() {
+        for width in [40, 90, 92, 93, 94] {
+            assert_eq!(page_height(width), 1 + 10 + 20 + 2, "picture {width} wide");
+        }
     }
 }

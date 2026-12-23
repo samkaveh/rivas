@@ -37,6 +37,16 @@ fn bullet(depth: u32) -> &'static str {
     }
 }
 
+/// Marker column of a list: its widest marker and one space.
+pub fn marker_width(ordered: bool, start: Option<u64>, items: usize) -> u32 {
+    if ordered {
+        let last = start.unwrap_or(1) + items.saturating_sub(1) as u64;
+        format!("{last}.").width() as u32 + 1
+    } else {
+        2
+    }
+}
+
 /// Renders a bullet, ordered or task list.
 ///
 /// Items stack tightly (no blank rows between them) next to a fixed marker
@@ -49,15 +59,8 @@ fn bullet(depth: u32) -> &'static str {
 #[component]
 pub fn ListBlock(props: &ListBlockProps) -> impl Into<AnyElement<'static>> {
     let start = props.start.unwrap_or(1);
-    let has_tasks = props.items.iter().any(|i| i.checked.is_some());
-    // Marker column: widest marker + one space of separation.
-    let marker_w = if props.ordered {
-        let last = start + props.items.len().saturating_sub(1) as u64;
-        format!("{last}.").width() as u32 + 1
-    } else {
-        2
-    };
-    let marker_w = if has_tasks { marker_w.max(2) } else { marker_w };
+    let marker_w = marker_width(props.ordered, props.start, props.items.len());
+    let viewport = props.viewport.as_ref().map(|v| v.inset(marker_w));
 
     element! {
         View(flex_direction: FlexDirection::Column) {
@@ -91,7 +94,7 @@ pub fn ListBlock(props: &ListBlockProps) -> impl Into<AnyElement<'static>> {
                     text_color,
                     props.depth,
                     &props.file_path,
-                    &props.viewport,
+                    &viewport,
                     nested_reveals.as_ref(),
                 );
 
@@ -112,7 +115,7 @@ pub fn ListBlock(props: &ListBlockProps) -> impl Into<AnyElement<'static>> {
                     text_color,
                     props.depth,
                     &props.file_path,
-                    &props.viewport,
+                    &viewport,
                     None,
                 );
                 element! {
