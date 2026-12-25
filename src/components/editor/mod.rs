@@ -190,6 +190,34 @@ impl EditorState {
             .clamp_col(self.row, self.col, self.mode == Mode::Insert);
     }
 
+    /// Replaces the matches on the given lines as one undoable change. See
+    /// [`crate::search::replace_lines`].
+    pub fn replace_lines(&mut self, lines: &[(usize, u64)], with: &crate::search::Replacement) -> Result<usize, String> {
+        let (text, count) =
+            crate::search::replace_lines(&self.buf.to_text(), lines, with).ok_or(crate::search::CHANGED)?;
+        self.push_undo();
+        self.buf = Buffer::new(&text);
+        self.structure = Default::default();
+        self.modified = true;
+        self.clamp();
+        Ok(count)
+    }
+
+    /// Puts the cursor on a match found by searching all files, and makes it
+    /// the pattern `n` / `N` repeat.
+    pub fn go_to_match(&mut self, row: usize, col: usize, matched: String) {
+        self.mode = Mode::Normal;
+        (self.row, self.col) = (row, col);
+        self.clamp();
+        // Open any fold hiding the line.
+        let row = self.row;
+        self.structure.folds.retain(|(head, last)| row <= *head || row > *last);
+        self.col_want = self.col;
+        self.last_search = matched;
+        self.search_forward = true;
+        self.needs_rerender = true;
+    }
+
     /// Returns the byte offset of the cursor from the start of the full document text.
     ///
     /// Used to map the logical `(row, col)` position to a byte position for the
@@ -746,6 +774,20 @@ mod tests {
     // ═════════════════════════════════════════════════════════════════════
     // 2. Basic Motions h/j/k/l
     // ═════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn going_to_a_match_opens_its_fold_and_sets_the_pattern() {
+        let mut s = ed("fn a() {\n    x\n}\nfn b() {\n    x\n}\nX");
+        s.structure.folds = [(0, 2), (3, 5)].into();
+        s.go_to_match(4, 4, "x".into());
+        assert_eq!((s.row, s.col), (4, 4));
+        assert_eq!(s.structure.folds, std::collections::BTreeSet::from([(0, 2)]));
+        key(&mut s, 'n');
+        assert_eq!((s.row, s.col), (1, 4));
+        // The file may have become shorter since it was searched.
+        s.go_to_match(99, 9, "x".into());
+        assert_eq!((s.row, s.col), (6, 0));
+    }
 
     #[test]
     fn motion_l_moves_right() {

@@ -150,6 +150,7 @@ pub enum Presentation {
 pub fn render_standalone(markdown: &str, source: &Path, dir: &Path, link_format: Format, presentation: Presentation) -> String {
     let body = render_markdown_with(
         markdown,
+        None,
         |url| inline_image(url, dir),
         |url| export_link(url, link_format),
     );

@@ -18,6 +18,12 @@ pub enum LeaderAction {
     Explorer,
     /// Start a forward search in the document (same as `/`).
     Search,
+    /// Search the contents of every file in the workspace.
+    Grep,
+    /// Search every file in the workspace and replace the matches.
+    Replace,
+    /// Show the last workspace search again.
+    GrepResume,
     /// Write the buffer (`:w`).
     Save,
     /// Quit, refusing if there are unsaved changes (`:q`).
@@ -112,6 +118,13 @@ const DIFF: &[LeaderEntry] = &[
     LeaderEntry { key: 'f', label: "Another file…", kind: Action(A::Diff(DiffPreset::OtherFile)) },
 ];
 
+const SEARCH: &[LeaderEntry] = &[
+    LeaderEntry { key: 'g', label: "In all files", kind: Action(A::Grep) },
+    LeaderEntry { key: 'b', label: "In this document", kind: Action(A::Search) },
+    LeaderEntry { key: 'r', label: "Search and replace", kind: Action(A::Replace) },
+    LeaderEntry { key: 'R', label: "Resume last search", kind: Action(A::GrepResume) },
+];
+
 const UI: &[LeaderEntry] = &[
     LeaderEntry { key: 't', label: "Next theme", kind: Action(A::NextTheme) },
     LeaderEntry { key: 'm', label: "Toggle math mode", kind: Action(A::ToggleMath) },
@@ -130,9 +143,10 @@ const QUIT: &[LeaderEntry] = &[
 pub const ROOT: &[LeaderEntry] = &[
     LeaderEntry { key: ' ', label: "Find file", kind: Action(A::FindFile) },
     LeaderEntry { key: 'e', label: "Explorer", kind: Action(A::Explorer) },
-    LeaderEntry { key: '/', label: "Search document", kind: Action(A::Search) },
+    LeaderEntry { key: '/', label: "Search in all files", kind: Action(A::Grep) },
     LeaderEntry { key: 'w', label: "Save", kind: Action(A::Save) },
     LeaderEntry { key: 'f', label: "file", kind: Group(FILE) },
+    LeaderEntry { key: 's', label: "search", kind: Group(SEARCH) },
     LeaderEntry { key: 'd', label: "diff", kind: Group(DIFF) },
     LeaderEntry { key: 'u', label: "ui", kind: Group(UI) },
     LeaderEntry { key: 'q', label: "quit", kind: Group(QUIT) },
@@ -289,6 +303,11 @@ mod tests {
 
     #[test]
     fn nested_groups_resolve() {
+        assert_eq!(step(&[], '/'), Step::Run(LeaderAction::Grep));
+        assert_eq!(step(&['s'], 'g'), Step::Run(LeaderAction::Grep));
+        assert_eq!(step(&['s'], 'r'), Step::Run(LeaderAction::Replace));
+        assert_eq!(step(&['s'], 'R'), Step::Run(LeaderAction::GrepResume));
+        assert_eq!(step(&['s'], 'b'), Step::Run(LeaderAction::Search));
         assert_eq!(step(&['f'], 'f'), Step::Run(LeaderAction::FindFile));
         assert_eq!(step(&['u'], 't'), Step::Run(LeaderAction::NextTheme));
         assert_eq!(step(&['q'], '!'), Step::Run(LeaderAction::ForceQuit));
@@ -312,7 +331,7 @@ mod tests {
 
     #[test]
     fn height_accounts_for_columns() {
-        // 9 entries: 2 columns at 60 wide → 5 rows + title + border.
+        // 10 entries: 2 columns at 60 wide → 5 rows + title + border.
         assert_eq!(menu_height(&[], 60), 1 + 5 + 2);
         assert_eq!(menu_height(&[], 200), 1 + 3 + 2);
     }

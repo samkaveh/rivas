@@ -3,7 +3,7 @@ pub mod html;
 pub mod renderer;
 
 use anyhow::Result;
-use renderer::{build_tree, render_markdown_to_html, render_sidebar_html};
+use renderer::{build_tree, render_markdown_at_line, render_markdown_to_html, render_sidebar_html};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -316,6 +316,23 @@ fn handle_connection(
                 headers.insert(k.trim().to_lowercase(), v.trim().to_string());
             }
         }
+        // POST /api/replace — writes to disk, so it is guarded like saving.
+        if full_path == "/api/replace" {
+            let len = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            if !(may_write(&headers, "x-rivas-replace") && len <= 32 * 1024 * 1024) {
+                return write_response(&mut stream, "403 Forbidden", "", b"Forbidden");
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body)?;
+            return match serde_json::from_slice::<ReplaceRequest>(&body) {
+                Ok(request) => {
+                    // The file watcher tells open pages to reload.
+                    let json = replace_json(root_dir, &request).to_string();
+                    write_response(&mut stream, "200 OK", "Content-Type: application/json\r\n", json.as_bytes())
+                }
+                Err(_) => write_response(&mut stream, "400 Bad Request", "", b"Bad Request"),
+            };
+        }
         let rel = full_path
             .split('?')
             .next()
@@ -374,34 +391,13 @@ fn handle_connection(
             .next()
             .map(url_decode)
             .and_then(|p| p.strip_prefix("/api/save/").map(str::to_string));
-        let host_ok = headers
-            .get("host")
-            .map(|h| is_loopback_host(h))
-            .unwrap_or(false);
-        let origin_ok = match headers.get("origin") {
-            None => true,
-            Some(o) => headers.get("host").is_some_and(|h| {
-                o == &format!("http://{h}") && is_loopback_host(h)
-            }),
-        };
-        let marked = headers.contains_key("x-rivas-save");
         let target = rel.as_deref().and_then(|r| safe_join(root_dir, r));
-        // Only files rivas shows as text: Markdown, or source/plain text
-        // that really is text on disk (never images or binaries).
-        let writable = target.as_ref().is_some_and(|p| {
-            use crate::filetype::FileKind;
-            p.is_file()
-                && match crate::filetype::kind_of(p) {
-                    FileKind::Markdown => true,
-                    FileKind::Text => fs::read(p).is_ok_and(|b| crate::filetype::looks_like_text(&b)),
-                    _ => false,
-                }
-        });
+        let writable = target.as_deref().is_some_and(is_writable_text);
         if rel.is_none() {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found");
             return Ok(());
         }
-        if !(host_ok && origin_ok && marked && writable) {
+        if !(may_write(&headers, "x-rivas-save") && writable) {
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden");
             return Ok(());
         }
@@ -473,6 +469,16 @@ fn handle_connection(
         return Ok(());
     }
 
+    // GET /api/search?q=<text>[&regex=1] — lines matching the text in any
+    // file of the workspace. With `&replace=<text>` also what they become.
+    if decoded_path == "/api/search" {
+        let q = query_param(query, "q").map(url_decode).unwrap_or_default();
+        let regex = query_param(query, "regex").is_some_and(|v| v == "1");
+        let replace = query_param(query, "replace").map(url_decode);
+        let json = search_json(root_dir, &q, regex, replace.as_deref()).to_string();
+        return write_response(&mut stream, "200 OK", "Content-Type: application/json\r\n", json.as_bytes());
+    }
+
     if decoded_path == "/" {
         // Check if there is a README or default markdown file to display
         if let Some(first_file) = find_default_markdown(root_dir) {
@@ -508,7 +514,9 @@ fn handle_connection(
         }
 
         if file_path.is_file() {
-            return serve_file_page(&mut stream, root_dir, &file_path, rel);
+            // `?line=N` (1-based) marks where that source line is.
+            let line = query_param(query, "line").and_then(|n| n.parse::<usize>().ok());
+            return serve_file_page(&mut stream, root_dir, &file_path, rel, line.map(|n| n.saturating_sub(1)));
         }
 
         let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
@@ -562,6 +570,91 @@ fn handle_connection(
     let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
     let _ = stream.write_all(resp.as_bytes());
     Ok(())
+}
+
+/// Whether a request may write to disk: it carries the custom header `marker`
+/// (which other sites cannot send without a preflight this server refuses),
+/// comes from this server's own pages, and names a loopback host.
+fn may_write(headers: &HashMap<String, String>, marker: &str) -> bool {
+    let Some(host) = headers.get("host").filter(|h| is_loopback_host(h)) else {
+        return false;
+    };
+    headers.contains_key(marker) && headers.get("origin").is_none_or(|o| *o == format!("http://{host}"))
+}
+
+/// Only files rivas shows as text can be written: Markdown, or source/plain
+/// text that really is text on disk (never images or binaries).
+fn is_writable_text(path: &Path) -> bool {
+    use crate::filetype::FileKind;
+    path.is_file()
+        && match crate::filetype::kind_of(path) {
+            FileKind::Markdown => true,
+            FileKind::Text => fs::read(path).is_ok_and(|b| crate::filetype::looks_like_text(&b)),
+            _ => false,
+        }
+}
+
+/// Body of `/api/replace`: the search, the new text, and the lines to change
+/// as `[path, 1-based line, check]` from the search's answer.
+#[derive(serde::Deserialize)]
+struct ReplaceRequest {
+    q: String,
+    regex: bool,
+    replace: String,
+    lines: Vec<(String, usize, String)>,
+}
+
+/// Replaces and answers `{ summary, complete }`, or `{ error }`.
+fn replace_json(root: &Path, request: &ReplaceRequest) -> serde_json::Value {
+    use serde_json::json;
+    let with = match crate::search::Replacement::new(&request.q, request.regex, &request.replace) {
+        Ok(with) if !request.q.is_empty() => with,
+        Ok(_) => return json!({ "error": "nothing to search for" }),
+        Err(e) => return json!({ "error": e }),
+    };
+    let mut done = crate::search::Replaced::default();
+    for lines in request.lines.chunk_by(|a, b| a.0 == b.0) {
+        let rel = &lines[0].0;
+        let listed: Option<Vec<_>> =
+            lines.iter().map(|(_, n, check)| Some((n.checked_sub(1)?, check.parse().ok()?))).collect();
+        let path = safe_join(root, rel).filter(|p| is_writable_text(p));
+        done.add(rel, match (path, listed) {
+            (Some(path), Some(listed)) => crate::search::replace_in_file(&path, &listed, &with),
+            _ => Err("cannot be written".into()),
+        });
+    }
+    json!({ "summary": done.summary(), "complete": !done.incomplete() })
+}
+
+/// Matching lines sent to the browser at most.
+const SEARCH_LIMIT: usize = 500;
+/// The same when replacing, which needs all of them.
+const REPLACE_LIMIT: usize = 2000;
+
+/// The answer of `/api/search`: `{ summary, hits: [{ path, line, match,
+/// segments: [[is_match, text]], check, new: [text] }], truncated }`, or
+/// `{ error }` for a broken regex. `new` has what each match on the line
+/// becomes when `replace` is given; `check` is a string because JavaScript
+/// numbers cannot hold it.
+fn search_json(root: &Path, query: &str, regex: bool, replace: Option<&str>) -> serde_json::Value {
+    use serde_json::json;
+    if query.is_empty() {
+        return json!({ "summary": "", "hits": [] });
+    }
+    let pattern = match crate::search::compile(query, regex) {
+        Ok(pattern) => pattern,
+        Err(e) => return json!({ "error": e }),
+    };
+    let limit = if replace.is_some() { REPLACE_LIMIT } else { SEARCH_LIMIT };
+    let replace = replace.and_then(|text| crate::search::Replacement::new(query, regex, text).ok());
+    let scope = crate::search::Scope { root, hidden: false, limit, open: None, replace: replace.as_ref() };
+    let results = crate::search::run(&scope, &pattern, || false, |_| {}).unwrap_or_default();
+    let hits: Vec<_> = results
+        .hits
+        .iter()
+        .map(|h| json!({ "path": h.rel, "line": h.line + 1, "match": h.matched, "segments": h.segments(), "check": h.check.to_string(), "new": h.replacements }))
+        .collect();
+    json!({ "summary": results.summary(), "hits": hits, "truncated": results.truncated })
 }
 
 /// Value of `key` in a URL query string (`a=1&b=2`).
@@ -646,6 +739,7 @@ fn serve_file_page(
     root_dir: &Path,
     file_path: &Path,
     rel_path: &str,
+    line: Option<usize>,
 ) -> Result<()> {
     use crate::filetype::FileKind;
     let raw_url = format!("/raw/{}", renderer::url_encode_path(rel_path));
@@ -657,7 +751,7 @@ fn serve_file_page(
     let (format, content_html, source) = match crate::filetype::kind_of(file_path) {
         FileKind::Markdown => {
             let markdown = fs::read_to_string(file_path)?;
-            ("markdown", render_markdown_to_html(&markdown, rel_path), markdown)
+            ("markdown", render_markdown_at_line(&markdown, rel_path, line), markdown)
         }
         FileKind::Image => (
             "image",
@@ -958,6 +1052,41 @@ mod tests {
     }
 
     #[test]
+    fn search_answers_with_segments_or_an_error() {
+        let dir = std::env::temp_dir().join(format!("rivas_api_search_{}", std::process::id()));
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/a.md"), "one\n  <b> Two\n").unwrap();
+        let found = search_json(&dir, "two", false, Some("2"));
+        let check = found["hits"][0]["check"].as_str().unwrap().to_string();
+        assert_eq!(
+            found,
+            serde_json::json!({
+                "summary": "1 match in 1 file",
+                "hits": [{
+                    "path": "docs/a.md", "line": 2, "match": "Two", "segments": [[false, "<b> "], [true, "Two"]],
+                    "check": check, "new": ["2"],
+                }],
+                "truncated": false,
+            })
+        );
+        assert_eq!(search_json(&dir, "", false, None)["hits"], serde_json::json!([]));
+        assert!(search_json(&dir, "(", true, None)["error"].is_string());
+
+        // Replacing accepts only listed lines of files inside the folder.
+        let replace = |path: &str, line| {
+            let lines = vec![(path.to_string(), line, check.clone())];
+            replace_json(&dir, &ReplaceRequest { q: "two".into(), regex: false, replace: "2".into(), lines })
+        };
+        for (path, line) in [("../a.md", 2), ("docs/none.md", 2), ("docs/a.md", 0), ("docs/a.md", 1)] {
+            assert_eq!(replace(path, line)["complete"], false, "{path}:{line}");
+        }
+        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "one\n  <b> Two\n");
+        assert_eq!(replace("docs/a.md", 2)["summary"], "Replaced 1 match in 1 file");
+        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "one\n  <b> 2\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_url_decode() {
         assert_eq!(url_decode("hello%20world"), "hello world");
         assert_eq!(url_decode("path/to/my%2Dfile.md"), "path/to/my-file.md");
@@ -1001,6 +1130,19 @@ mod security_tests {
         assert!(safe_join(&root, "a/../../b").is_none());
         assert_eq!(safe_join(&root, "docs/a.md"), Some(root.join("docs/a.md")));
         assert_eq!(safe_join(&root, "./a.md"), Some(root.join("a.md")));
+    }
+
+    #[test]
+    fn only_own_pages_may_write() {
+        let ok = |pairs: &[(&str, &str)]| {
+            may_write(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), "x-mark")
+        };
+        assert!(ok(&[("host", "localhost:3000"), ("x-mark", "1"), ("origin", "http://localhost:3000")]));
+        assert!(ok(&[("host", "localhost:3000"), ("x-mark", "1")]));
+        assert!(!ok(&[("host", "localhost:3000")]));
+        assert!(!ok(&[("x-mark", "1")]));
+        assert!(!ok(&[("host", "evil.example"), ("x-mark", "1"), ("origin", "http://evil.example")]));
+        assert!(!ok(&[("host", "localhost:3000"), ("x-mark", "1"), ("origin", "http://evil.example")]));
     }
 
     #[test]

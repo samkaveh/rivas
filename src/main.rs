@@ -15,6 +15,7 @@ mod export;
 mod filetype;
 mod lib_file_cache;
 mod output;
+mod search;
 mod server;
 mod syntax;
 mod theme;

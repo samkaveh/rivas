@@ -27,6 +27,8 @@ rivas export notes.md    # write notes.html
 | `i` / `Esc` | Start / stop typing |
 | `\` | File explorer |
 | `Ctrl+P` | Find a file |
+| `Space /` | Search in all files |
+| `Space s r` | Replace in all files |
 | `Ctrl+T` | Next theme |
 | `:w` / `:q` | Save / quit |
 | `F1` | All keys |
